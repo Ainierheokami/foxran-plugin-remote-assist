@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Optional
 
 from app.logger import setup_logger
 
@@ -23,6 +23,32 @@ class CannotStart(Exception):
     """发起不了，内容可以直接给她看。"""
 
 
+def _private_session_of(platform: str, user_id: str) -> Optional[tuple[str, str, str]]:
+    """和这个超管的私聊：（平台, 账号, 会话）。
+
+    有的平台上同一个人在群里和私聊里是两个账号。换账号找时要求两样都成立：已经确认是同一个人，那个账号自己也是超管。"""
+    from app.adapters.control.policy import platform_policy
+    from app.conversation.store import get_history_store
+    from app.memory.identity_links import IdentityLinkStore, confirmed_people
+    from app.memory.memory_manager import memory_manager
+
+    history = get_history_store()
+    if sessions := history.private_sessions_for(platform, user_id):
+        return platform, user_id, sessions[0]
+    db = memory_manager.db_session
+    person = confirmed_people(db, [(platform, user_id)]).get((platform, user_id))
+    if not person:
+        return None
+    accounts = [(str(item.platform), str(item.external_user_id)) for item in IdentityLinkStore(db).accounts(person)]
+    same = confirmed_people(db, accounts)
+    for account in accounts:
+        if same.get(account) != same.get((platform, user_id)) or not platform_policy.is_admin(account[0], None, account[1], "private", None):
+            continue
+        if sessions := history.private_sessions_for(*account):
+            return (*account, sessions[0])
+    return None
+
+
 async def _private_chat(session_ctx: Any) -> Any:
     """能把配对码私下交给发起人的会话。网页里返回 None：那里本来就只有他自己。"""
     if str(getattr(session_ctx, "platform", "") or "") == "webui":
@@ -31,16 +57,19 @@ async def _private_chat(session_ctx: Any) -> Any:
     if conversation is not None and conversation.scope == "private":
         return session_ctx
 
-    from app.conversation.store import get_history_store
     from app.projects.access import superadmin_id
     from app.tasks.core.wake import revive_session
 
     user_id = superadmin_id(session_ctx)
-    found = await asyncio.to_thread(get_history_store().private_sessions_for, session_ctx.platform, user_id) if user_id else []
-    session = await revive_session(found[0], platform=session_ctx.platform, params={"session_id": found[0]}) if found else None
+    try:
+        found = _private_session_of(session_ctx.platform, user_id) if user_id else None
+        session = await revive_session(found[2], platform=found[0], params={"session_id": found[2]}) if found else None
+    except Exception:
+        logger.exception("[远程协助] 找不到和发起人的私聊")
+        found = session = None
     # 拿到的必须真是和他本人的私聊，拿不准就当没有
     where = getattr(session, "conversation", None)
-    if where is None or where.scope != "private" or str(where.id) != str(user_id):
+    if where is None or where.scope != "private" or str(where.id) != found[1]:
         raise CannotStart("配对码不能发在群里，但你和发起人还没有私聊过，私聊发不过去。让他先私聊你说一句话，再到这里重新发起；也可以直接在私聊里发起。")
     return session
 
