@@ -26,7 +26,7 @@
           <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
           <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
         <div class="rounded-md border p-3 text-sm text-muted-foreground">
-          网页上新建的协助是隐私会话，内容不留。在聊天里发起的，查到的内容会和平常的聊天一样留在那个聊天的记录里，在群里发起时群友也可能看到她说的结果。
+          网页上新建的协助是隐私会话，聊天内容到时整个删掉。在聊天里发起的，查到的内容会和平常的聊天一样留在那个聊天的记录里，在群里发起时群友也可能看到她说的结果。不管哪种，操作记录和截图都留 30 天。
         </div>
       </form>
     </div>
