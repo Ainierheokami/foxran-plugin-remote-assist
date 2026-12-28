@@ -1,0 +1,763 @@
+"""实时操控：收对方电脑的画面流，把一串键鼠动作发过去。
+
+客户端连 ``/remote-assist/live``，约定见客户端仓库的 docs/protocol.md 第二节。画面只放内存，只留最新一张，结束就清。
+
+这一层不管是谁在操作：现在是 agent 一轮一轮地用（control_tool.py），以后可以是按帧实时推理的模型，
+那种实现 :class:`Driver`，交给 :func:`drive` 就行。都跑在宿主的事件循环里，这里不解码图片。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import uuid
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Optional, Protocol, Sequence, Union
+
+from fastapi import APIRouter, WebSocket
+
+from app.logger import setup_logger
+
+from . import broker, store
+
+logger = setup_logger(__name__)
+router = APIRouter(tags=["远程协助"])
+
+PATH = "/remote-assist/live"
+HELLO_SECONDS = 5.0
+MAX_GREETING = 20  # 还没报上令牌的连接最多同时这么多
+CALL_SECONDS = 40.0  # 等对方的程序来连
+ASK_SECONDS = 90.0  # 等对方点同意
+REPLY_SECONDS = 10.0  # 换画面、列窗口的回话
+QUIET_SECONDS = 20.0  # 开始后每秒至少有一个画面头，这么久没动静就当断了
+LOST_SECONDS = 60.0  # 断线后等它连回来
+IDLE_SECONDS = 600.0  # 这么久没人看也没人动，就别再占着对方的屏幕
+WATCH_SECONDS = 3.0
+
+MAX_FRAME = 4_000_000
+MAX_HEADER = 4_096
+MAX_TEXT = 128_000
+MAX_SIDE = 2_560
+MAX_MESSAGES = 120  # 每秒最多几条
+MAX_OUT = 500  # 发不出去的攒到这么多就断开
+MAX_PENDING = 30
+
+MAX_STEPS = 200
+MAX_ACT_MS = 30_000
+# 协议保证客户端记得 60 秒内的帧，留点余量
+FRAME_MEMORY_SECONDS = 50.0
+
+PAUSED = {
+    "user": "对方正在自己动键盘鼠标，停手 3 秒后会自动恢复。先别抢，等恢复了看一眼新画面再接着做",
+    "button": "对方点了暂停，要对方自己点继续。在聊天里跟人说一声，等对方，别反复试",
+    "secure": "对方的电脑停在管理员确认框或锁屏上，那里碰不了。请对方自己处理完再继续",
+}
+
+
+class LiveError(Exception):
+    """做不成的原因，写成能直接给模型或人看的话。"""
+
+
+class Ended(LiveError):
+    """这一场已经结束。"""
+
+
+class Refused(Ended):
+    """对方没有同意。"""
+
+
+class _BadClient(Exception):
+    """对方发来的东西不合约定。"""
+
+
+@dataclass(frozen=True)
+class Frame:
+    n: int
+    at: int  # 对方电脑的时钟，毫秒
+    w: int
+    h: int
+    rect: tuple  # 在对方桌面上的位置，物理像素
+    cursor: Optional[tuple]
+    lost: bool  # target 模式跟丢了
+    pic: int  # 画面内容来自第几帧；没变时 n 往前走，pic 不变
+    got: float  # 收到的时刻，time.monotonic()
+    jpeg: bytes = b""
+
+
+@dataclass(frozen=True)
+class Done:
+    ok: bool
+    text: str = ""
+    step: Optional[int] = None  # 停在哪一步，从 0 数
+    at: int = 0
+
+
+# ---- 画面选择和动作 ----
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < 1_000_000
+
+
+def _numbers(value: Any, count: int) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == count and all(_number(item) for item in value)
+
+
+def _rect(value: Any) -> bool:
+    return _numbers(value, 4) and value[2] > 0 and value[3] > 0
+
+
+def check_view(view: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    view = {"mode": "screen", **(view or {})}
+    for key in ("screen", "window"):
+        if isinstance(view.get(key), int):  # 模型常把编号写成数字
+            view[key] = str(view[key])
+    for key in ("rect", "size"):
+        if isinstance(view.get(key), (list, tuple)):  # 从图上换算来的常带小数
+            view[key] = [round(item) if _number(item) else item for item in view[key]]
+    try:
+        broker.check_view(view)
+    except ValueError as exc:
+        raise LiveError(str(exc)) from exc
+    return view
+
+
+# 动作 -> (必填, 可选)
+_STEPS = {
+    "move": ({"x", "y"}, {"ms"}), "click": (set(), {"x", "y", "button", "count"}),
+    "down": (set(), {"button"}), "up": (set(), {"button"}), "drag": ({"path"}, {"ms", "button"}),
+    "scroll": ({"x", "y"}, {"dx", "dy"}), "type": ({"text"}, {"cps"}), "key": ({"keys"}, {"ms"}),
+    "wait": ({"ms"}, set()), "until_change": ({"rect"}, {"ms"}),
+}
+_STEP_RANGES = {"ms": (0, MAX_ACT_MS), "count": (1, 3), "cps": (1, 500), "dx": (-100, 100), "dy": (-100, 100)}
+_FORBIDDEN = ({"win", "l"}, {"ctrl", "alt", "del"}, {"ctrl", "alt", "delete"})
+
+
+def _bad_step(step: Any, w: int, h: int) -> str:
+    """这一步哪里不对；没问题返回空。"""
+    if not isinstance(step, dict) or not isinstance(step.get("do"), str) or step["do"] not in _STEPS:
+        return f"do 只能是 {'、'.join(_STEPS)}"
+    do = step["do"]
+    must, may = _STEPS[do]
+    given = set(step) - {"do"}
+    if missing := must - given:
+        return f"{do} 要写 {'、'.join(sorted(missing))}"
+    if extra := given - must - may:
+        return f"{do} 没有 {'、'.join(sorted(extra))} 这个参数"
+    if ("x" in step) != ("y" in step):
+        return "x、y 要么都写，要么都不写"
+    for key, (low, high) in _STEP_RANGES.items():
+        if key in step and not (_number(step[key]) and low <= step[key] <= high):
+            return f"{key} 是 {low} 到 {high}"
+    if do == "wait" and step["ms"] > 5000:
+        return "wait 最多 5000 毫秒；等界面变化用 until_change"
+    if step.get("button", "left") not in ("left", "right", "middle"):
+        return "button 是 left、right 或 middle"
+    if do == "type" and not (isinstance(step["text"], str) and 0 < len(step["text"]) <= 5000):
+        return "text 是 1 到 5000 个字"
+    if do == "key":
+        keys = step["keys"]
+        if not (isinstance(keys, list) and 1 <= len(keys) <= 6 and all(isinstance(key, str) and 0 < len(key) <= 20 for key in keys)):
+            return "keys 是按键名的列表，如 [\"ctrl\", \"s\"]"
+        if {key.lower() for key in keys} in _FORBIDDEN:
+            return "锁屏和 Ctrl+Alt+Del 不能替对方按"
+    if do == "until_change" and not _rect(step["rect"]):
+        return "rect 是图里的 [x, y, 宽, 高]"
+    points = step.get("path", [])
+    if do == "drag" and not (isinstance(points, list) and 2 <= len(points) <= 200 and all(_numbers(point, 2) for point in points)):
+        return "path 是 2 到 200 个 [x, y]"
+    if "x" in step:
+        if not (_number(step["x"]) and _number(step["y"])):
+            return "x、y 要是数字"
+        points = [(step["x"], step["y"])]
+    if do == "until_change":
+        points = [step["rect"][:2]]
+    if any(not (0 <= x <= w and 0 <= y <= h) for x, y in points):
+        return f"坐标超出了那张图（{w}×{h}）"
+    return ""
+
+
+def _step_ms(step: Dict[str, Any]) -> float:
+    if step["do"] == "type":
+        return len(step["text"]) * 1000 / step.get("cps", 25)
+    return step.get("ms", {"move": 300, "drag": 500, "until_change": 3000, "key": 40}.get(step["do"], 50))
+
+
+def check_steps(steps: Any, w: int, h: int) -> float:
+    """不对就说清是第几步；对的话返回大约要做多少毫秒。"""
+    if not isinstance(steps, (list, tuple)) or not 1 <= len(steps) <= MAX_STEPS:
+        raise LiveError(f"steps 要有 1 到 {MAX_STEPS} 步")
+    for number, step in enumerate(steps, 1):
+        if problem := _bad_step(step, w, h):
+            raise LiveError(f"第 {number} 步不对：{problem}。这一串都没有做")
+    total = sum(_step_ms(step) for step in steps)
+    if total > MAX_ACT_MS:
+        raise LiveError(f"这一串加起来约 {total / 1000:.0f} 秒，一次最多 {MAX_ACT_MS // 1000} 秒，分成几次。这一串都没有做")
+    return total
+
+
+def scale_steps(steps: Sequence[Dict[str, Any]], kx: float, ky: float) -> List[Dict[str, Any]]:
+    """给人看的图缩小过时，把上面的坐标换回原图。"""
+    out = []
+    for step in steps:
+        step = dict(step)
+        if "x" in step:
+            step["x"], step["y"] = round(step["x"] * kx), round(step["y"] * ky)
+        if "path" in step:
+            step["path"] = [[round(x * kx), round(y * ky)] for x, y in step["path"]]
+        if "rect" in step:
+            x, y, w, h = step["rect"]
+            step["rect"] = [round(x * kx), round(y * ky), max(1, round(w * kx)), max(1, round(h * ky))]
+        out.append(step)
+    return out
+
+
+# ---- 一场操控 ----
+
+class _Link:
+    """一条连接。要发的都排进队列由一个任务发，谁也不用等对方收。"""
+
+    def __init__(self, ws: WebSocket) -> None:
+        self.ws = ws
+        self.out: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
+        self.stuck = asyncio.Event()
+
+    def send(self, **message: Any) -> None:
+        if self.out.qsize() >= MAX_OUT:
+            self.stuck.set()
+            return
+        self.out.put_nowait(json.dumps(message, ensure_ascii=False))
+
+    def finish(self) -> None:
+        self.out.put_nowait(None)
+
+    async def write(self) -> None:
+        while (text := await self.out.get()) is not None:
+            await asyncio.wait_for(self.ws.send_text(text), QUIET_SECONDS)
+
+
+class Live:
+    """一次协助里的一场操控。用 :func:`start` 开。"""
+
+    def __init__(self, assist_id: str, view: Dict[str, Any], control: bool, title: str) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.assist_id = assist_id
+        self.view = self._wanted = view
+        self.control = control
+        self.title = title
+        self.state = "calling"  # calling 等客户端来连 / asking 等对方同意 / ready / lost 断线 / ended
+        self.paused = ""
+        self.reason = ""
+        self.refused = False
+        self.screens: List[Dict[str, Any]] = []
+        self.windows: List[Dict[str, Any]] = []
+        self.frame: Optional[Frame] = None
+        self.recent: Deque[Frame] = deque(maxlen=60)  # 只有位置和时间，不带图
+        self._view_from = 0  # 从第几帧起是现在的画面范围
+        self._link: Optional[_Link] = None
+        self._bell = asyncio.Event()
+        self._seq = 0
+        self._acts: Dict[int, "asyncio.Future[Done]"] = {}
+        self._acts_until = 0.0
+        self._replies: Dict[str, "asyncio.Future[Dict[str, Any]]"] = {}
+        self._turn = asyncio.Lock()
+        self._used = self._lost_at = time.monotonic()
+        self._watcher = asyncio.create_task(self._watch())
+
+    # -- 给上层用的 --
+
+    async def latest(self, after: Optional[Frame] = None, timeout: float = 5.0) -> Optional[Frame]:
+        """最新的画面。给了 after 就等到画面和它不一样；等不到返回 None。"""
+        self._used = time.monotonic()
+        return self.frame if await self._until(lambda: self._fresh(after), timeout) else None
+
+    def same_view(self, frame: Frame) -> bool:
+        """这张图拍的是不是现在的画面范围。"""
+        return frame.n >= self._view_from
+
+    def _fresh(self, after: Optional[Frame]) -> bool:
+        return self.state == "ready" and self.frame is not None and self.same_view(self.frame) and (after is None or self.frame.pic != after.pic)
+
+    async def frames(self, until: Callable[[], bool] = lambda: False) -> AsyncIterator[Frame]:
+        """画面一变就给最新的；来不及看的直接跳过。这一场结束，或者 until 为真时停。"""
+        last: Optional[Frame] = None
+        with suppress(Ended):
+            while True:
+                await self._until(lambda: until() or self._fresh(last), IDLE_SECONDS)
+                if until():
+                    return
+                if self._fresh(last) and self.frame is not None:
+                    last = self.frame
+                    yield last
+
+    async def settled(self, quiet: float = 0.4, timeout: float = 4.0) -> tuple[Optional[Frame], bool]:
+        """等画面停下来：quiet 秒没有新图就算停了。返回 (画面, 停没停)。"""
+        quiet = max(quiet, 2.5 / self.view.get("fps", 15))
+        end = time.monotonic() + max(timeout, quiet)
+        frame = await self.latest()
+        while frame is not None and (left := end - time.monotonic()) > 0:
+            newer = await self.latest(frame, min(quiet, left))
+            if newer is None:
+                return self.frame, left >= quiet
+            frame = newer
+        return frame, False
+
+    def send_act(self, steps: Sequence[Dict[str, Any]], on: Frame) -> "asyncio.Future[Done]":
+        """发出去就回来，结果在返回的 Future 里；它一定会有结果，不会一直挂着。"""
+        link = self._ready()
+        if not self.control:
+            raise LiveError("这一场对方只让看，没让动键盘鼠标")
+        if self.paused:
+            raise LiveError(PAUSED[self.paused])
+        if not self.same_view(on):
+            raise LiveError("画面范围已经换了，这些坐标是旧图上的，看了新图再做")
+        spent = check_steps(steps, on.w, on.h)
+        number, now = on.n, time.monotonic()
+        if now - on.got > FRAME_MEMORY_SECONDS:
+            # 想得太久，对方已经不记得那一帧了。画面一直没变的话，用最新的帧号是一回事
+            if self.frame is None or self.frame.pic != on.pic:
+                raise LiveError("那张图太旧了，画面后来变过。先看新的画面再做")
+            number = self.frame.n
+        if len(self._acts) >= MAX_PENDING:
+            raise LiveError("前面的动作还没做完，等一等再发")
+        self._used = now
+        self._seq += 1
+        self._acts_until = max(self._acts_until, now) + spent / 1000 + 15
+        future: "asyncio.Future[Done]" = asyncio.get_running_loop().create_future()
+        self._acts[self._seq] = future
+        link.send(t="act", seq=self._seq, on=number, steps=list(steps))
+        return future
+
+    async def act(self, steps: Sequence[Dict[str, Any]], on: Frame, wait: bool = True) -> Union[Done, "asyncio.Future[Done]"]:
+        """做一串动作。wait 为假时不等做完，返回 Future。等的过程中被取消，对方那边也会停手、松开按键。"""
+        future = self.send_act(steps, on)
+        if not wait:
+            return future
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            self.cancel("被叫停了")
+            raise
+
+    def cancel(self, why: str = "已经取消") -> None:
+        """放弃没做完的动作，松开按着的键。等着的马上有结果。"""
+        if self._link is not None and self.state == "ready":
+            self._link.send(t="cancel")
+        self._drop_acts(why)
+
+    async def set_view(self, view: Dict[str, Any]) -> Frame:
+        """换画面范围，返回新范围的第一张图。没换成就保持原来的。"""
+        view = check_view(view)
+        async with self._turn:
+            answer = await self._ask("view", view=view)
+            if answer.get("ok") is not True:
+                raise LiveError(f"画面没换成，还是原来的范围：{answer['text'] or '对方的程序没说原因'}")
+            frame = await self.latest(timeout=REPLY_SECONDS)
+        if frame is None:
+            raise LiveError("范围换了，但新画面一直没来")
+        return frame
+
+    async def list_windows(self) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """现在的屏幕和窗口。"""
+        async with self._turn:
+            await self._ask("windows")
+        return self.screens, self.windows
+
+    def status(self, text: str) -> None:
+        """对方状态条上的一句话。"""
+        if self._link is not None and self.state == "ready":
+            self._link.send(t="status", text=" ".join(text.split())[:40])
+
+    def stop(self, reason: str = "做完了") -> None:
+        self._end(reason)
+
+    # -- 里面的 --
+
+    def _ended(self) -> Ended:
+        return Refused(f"对方没有同意：{self.reason}") if self.refused else Ended(f"实时操控已经结束：{self.reason}")
+
+    def _ready(self) -> _Link:
+        if self.state == "ended":
+            raise self._ended()
+        if self.state != "ready" or self._link is None:
+            raise LiveError("对方的电脑断线了，正在等它连回来" if self.state == "lost" else "对方还没准备好")
+        return self._link
+
+    def _ring(self) -> None:
+        bell, self._bell = self._bell, asyncio.Event()
+        bell.set()
+
+    async def _until(self, ready: Callable[[], bool], timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while True:
+            if self.state == "ended":
+                raise self._ended()
+            if ready():
+                return True
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._bell.wait(), left)
+
+    async def _ask(self, kind: str, **message: Any) -> Dict[str, Any]:
+        link = self._ready()
+        self._used = time.monotonic()
+        future = self._replies[kind] = asyncio.get_running_loop().create_future()
+        if kind == "view":
+            self._wanted = message["view"]
+        link.send(t=kind, **message)
+        try:
+            return await asyncio.wait_for(future, REPLY_SECONDS)
+        except asyncio.TimeoutError:
+            raise LiveError("对方的程序没有回话，过一会儿再试") from None
+        finally:
+            self._replies.pop(kind, None)
+
+    def _reply(self, kind: str, answer: Dict[str, Any]) -> bool:
+        future = self._replies.get(kind)
+        if future is None or future.done():
+            return False
+        future.set_result(answer)
+        return True
+
+    def _drop_acts(self, why: str) -> None:
+        acts, self._acts, self._acts_until = self._acts, {}, 0.0
+        for future in acts.values():
+            if not future.done():
+                future.set_result(Done(False, why))
+
+    def _drop_replies(self, why: str) -> None:
+        for future in self._replies.values():
+            if not future.done():
+                future.set_exception(LiveError(why))
+
+    def _end(self, reason: str, refused: bool = False) -> None:
+        if self.state == "ended":
+            return
+        self.state, self.reason, self.refused = "ended", reason, refused
+        if _lives.get(self.assist_id) is self:
+            del _lives[self.assist_id]
+        if self._link is not None:
+            self._link.send(t="stop", reason=reason[:200])
+            self._link.finish()
+            self._link = None
+        self._drop_acts(f"实时操控结束了：{reason}")
+        self._drop_replies(f"实时操控结束了：{reason}")
+        self.frame = None
+        self.recent.clear()
+        if self._watcher is not asyncio.current_task():
+            self._watcher.cancel()
+        self._ring()
+        logger.info("[远程协助] %s 实时操控结束：%s", self.assist_id, reason)
+
+    async def _watch(self) -> None:
+        """兜底：协助结束、断线太久、没人用、动作没回话，都不能一直挂着。"""
+        while self.state != "ended":
+            await asyncio.sleep(WATCH_SECONDS)
+            now = time.monotonic()
+            if self._acts and now > self._acts_until:
+                self.cancel("对方的程序没有回话，不知道做了没有，先看看画面")
+            if self.state == "lost" and now - self._lost_at > LOST_SECONDS:
+                self._end("对方断线后没有连回来")
+            elif now - self._used > IDLE_SECONDS and not self._acts:
+                self._end("太久没有动静，自动停了")
+            try:
+                assist = await asyncio.to_thread(store.get, self.assist_id)
+            except Exception:
+                logger.warning("[远程协助] 查协助状态失败", exc_info=True)
+                continue
+            if assist is None or assist["state"] != "connected":
+                self._end((assist or {}).get("end_reason") or "协助已经结束")
+
+    # -- 连接 --
+
+    def _attach(self, link: _Link) -> None:
+        old, self._link = self._link, link
+        if old is not None:
+            self._drop_acts("对方重新连了一次，不知道做到哪了，先看看画面")
+            self._drop_replies("对方重新连了一次，再试一次")
+            old.finish()
+        self.state, self.paused = "asking", ""
+        link.send(t="start", id=self.id, title=self.title, control=self.control, view=self.view)
+        self._ring()
+
+    def _detach(self, link: _Link) -> None:
+        if self._link is not link:
+            return  # 已经换成新的连接，或者这一场已经结束
+        self._link, self.state, self.paused, self._lost_at = None, "lost", "", time.monotonic()
+        self._drop_acts("对方的电脑断线了，不知道做到哪了，等它连回来先看看画面")
+        self._drop_replies("对方的电脑断线了")
+        self._ring()
+        logger.info("[远程协助] %s 实时操控断线，等它连回来", self.assist_id)
+
+    def _on_frame(self, link: _Link, data: bytes) -> None:
+        head, jpeg = _split(data)
+        if self.state != "ready":
+            return
+        last = self.frame
+        if self.recent and head["n"] <= self.recent[-1].n:
+            raise _BadClient("帧号没有往前走")
+        link.send(t="ack", n=head["n"])
+        rect, cursor = tuple(head["rect"]), tuple(head["cursor"]) if head["cursor"] is not None else None
+        place = {"n": head["n"], "at": head["at"], "rect": rect, "cursor": cursor, "lost": head.get("lost") is True, "got": time.monotonic()}
+        if head.get("same") is True:
+            if last is None:
+                return
+            self.frame = replace(last, **place)
+        else:
+            self.frame = Frame(**place, w=head["w"], h=head["h"], pic=head["n"], jpeg=jpeg)
+        self.recent.append(replace(self.frame, jpeg=b""))
+        self._ring()
+
+    def _on_text(self, text: str) -> None:
+        message = _json(text, MAX_TEXT)
+        kind = message.get("t")
+        if kind == "ready" and self.state == "asking":
+            self.state, self.control = "ready", self.control and message.get("control") is True
+            self._list(message)
+        elif kind == "refused":
+            self._end(_words(message) or "没说原因", refused=True)
+        elif kind == "bye":
+            self._end(_words(message) or "对方停止了操控")
+        elif kind == "paused":
+            self.paused = message["why"] if message.get("why") in list(PAUSED) else "button"
+        elif kind == "resumed":
+            self.paused = ""
+        elif kind == "done":
+            seq = message.get("seq")
+            future = self._acts.pop(seq, None) if isinstance(seq, int) else None
+            if future is not None and not future.done():
+                step, at = message.get("step"), message.get("at")
+                future.set_result(Done(message.get("ok") is True, _words(message), step if isinstance(step, int) else None, at if isinstance(at, int) else 0))
+        elif kind == "view":
+            if message.get("ok") is True:
+                if not isinstance(message.get("n"), int):
+                    raise _BadClient("换画面的回话少了 n")
+                self.view, self._view_from = self._wanted, message["n"]
+                self._reply("view", {"ok": True})
+            else:
+                self._reply("view", {"ok": False, "text": _words(message)})
+        elif kind == "windows":
+            self._list(message)
+            self._reply("windows", {})
+        self._ring()
+
+    def _list(self, message: Dict[str, Any]) -> None:
+        for key, most in (("screens", 16), ("windows", 200)):
+            items = message.get(key)
+            setattr(self, key, [item for item in items if isinstance(item, dict)][:most] if isinstance(items, list) else [])
+
+
+def _words(message: Dict[str, Any]) -> str:
+    text = message.get("text")
+    return " ".join(text.split())[:200] if isinstance(text, str) else ""
+
+
+def _json(text: Union[str, bytes], limit: int) -> Dict[str, Any]:
+    if len(text) > limit:
+        raise _BadClient("消息太大")
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise _BadClient("不是 JSON") from exc
+    if not isinstance(found, dict):
+        raise _BadClient("不是 JSON 对象")
+    return found
+
+
+def _split(data: bytes) -> tuple[Dict[str, Any], bytes]:
+    if len(data) > MAX_FRAME:
+        raise _BadClient("一帧太大")
+    size = int.from_bytes(data[:4], "big")
+    if not 2 <= size <= min(MAX_HEADER, len(data) - 4):
+        raise _BadClient("帧头长度不对")
+    head = _json(data[4:4 + size], MAX_HEADER)
+    whole = lambda key, low, high: isinstance(head.get(key), int) and not isinstance(head[key], bool) and low <= head[key] <= high
+    head.setdefault("cursor", None)
+    if not (whole("n", 1, 2 ** 53) and whole("at", 0, 2 ** 53) and whole("w", 1, MAX_SIDE) and whole("h", 1, MAX_SIDE)
+            and _rect(head.get("rect")) and (head["cursor"] is None or _numbers(head["cursor"], 2))):
+        raise _BadClient("帧头内容不对")
+    jpeg = data[4 + size:]
+    if head.get("same") is not True and not jpeg.startswith(b"\xff\xd8\xff"):
+        raise _BadClient("画面不是 JPEG")
+    return head, jpeg
+
+
+_lives: Dict[str, Live] = {}
+_greeting = 0
+
+
+def current(assist_id: str) -> Optional[Live]:
+    """正在进行的那一场。"""
+    return _lives.get(assist_id)
+
+
+def live_for(assist_id: str) -> Optional[Dict[str, Any]]:
+    """放进 poll 的回答：只在等客户端来连（或断线后连回来）时有。"""
+    live = _lives.get(assist_id)
+    return {"id": live.id} if live is not None and live.state in ("calling", "lost") else None
+
+
+def end_for(assist_id: str, reason: str) -> None:
+    """协助结束时叫停。没有在操控就什么都不做。"""
+    if live := _lives.get(assist_id):
+        live.stop(reason)
+
+
+async def shutdown() -> None:
+    """插件停用：告诉对方停了，给一点时间把话发出去。"""
+    if _lives:
+        for assist_id in list(_lives):
+            end_for(assist_id, "服务器停了")
+        await asyncio.sleep(0.2)
+
+
+async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "") -> Live:
+    """开一场，等到对方同意、第一张画面到了才返回。"""
+    view = check_view(view)
+    if assist["state"] != "connected":
+        raise LiveError("协助已经结束，或者对方还没连上")
+    if assist["id"] in _lives:
+        raise LiveError("这次协助已经有一场实时操控在进行")
+    if not broker.online(assist):
+        raise LiveError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
+    if broker.allow(assist["id"])["screenshot"] == "never":
+        raise LiveError("对方没有给看屏幕的权限，只有对方自己能放开。真需要就用 remote_computer 的 request 去请（want 写 screenshot，要操作再加 control）")
+    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80])
+    broker.wake(assist["id"])
+    try:
+        if not await live._until(lambda: live.state != "calling", CALL_SECONDS):
+            raise LiveError("对方的程序没有来连。可能断网、睡眠了，或者程序版本太旧不支持实时操控")
+        if not await live._until(lambda: live.state == "ready", ASK_SECONDS):
+            raise LiveError("对方一直没有点同意。在聊天里问问对方在不在")
+        if await live.latest(timeout=REPLY_SECONDS) is None:
+            raise LiveError("对方同意了，但画面一直没来")
+    except BaseException as exc:
+        live.stop(str(exc) or "被叫停了")
+        raise
+    return live
+
+
+@router.websocket(PATH)
+async def live_socket(ws: WebSocket) -> None:
+    global _greeting
+    if _greeting >= MAX_GREETING:
+        await ws.close(1013)
+        return
+    _greeting += 1
+    try:
+        await ws.accept()
+        live = await _greet(ws)
+    finally:
+        _greeting -= 1
+    if live is None:
+        with suppress(Exception):
+            await ws.close(1008)
+        return
+    link = _Link(ws)
+    live._attach(link)
+    tasks = [asyncio.create_task(job) for job in (_read(ws, live, link), link.write(), link.stuck.wait())]
+    code = 1000
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if tasks[0].done() and isinstance(tasks[0].exception(), _BadClient):
+            logger.warning("[远程协助] %s 发来的内容不对，断开：%s", live.assist_id, tasks[0].exception())
+            code = 1008
+        elif live.state == "ended":
+            # 是它自己说停的：读的那边先结束，把要发的 stop 发完
+            await asyncio.wait(tasks[1:2], timeout=1.0)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        live._detach(link)
+        with suppress(Exception):
+            await ws.close(code)
+
+
+async def _greet(ws: WebSocket) -> Optional[Live]:
+    """核对令牌和这一场的编号。"""
+    try:
+        message = await asyncio.wait_for(ws.receive(), HELLO_SECONDS)
+        hello = _json(message.get("text") or "", MAX_HEADER)
+    except (asyncio.TimeoutError, _BadClient):
+        return None
+    token = hello.get("token")
+    if hello.get("t") != "hello" or not isinstance(token, str):
+        return None
+    assist = await asyncio.to_thread(store.by_token, token)
+    live = _lives.get(assist["id"]) if assist else None
+    return live if live is not None and live.id == hello.get("id") else None
+
+
+async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
+    since, count = time.monotonic(), 0
+    while live._link is link:
+        try:
+            message = await asyncio.wait_for(ws.receive(), QUIET_SECONDS if live.state == "ready" else ASK_SECONDS)
+        except asyncio.TimeoutError:
+            return
+        if message["type"] == "websocket.disconnect" or live._link is not link:
+            return
+        now = time.monotonic()
+        if now - since >= 2:
+            since, count = now, 0
+        count += 1
+        if count > MAX_MESSAGES * 2:
+            raise _BadClient("消息太密")
+        if (data := message.get("bytes")) is not None:
+            live._on_frame(link, data)
+        else:
+            live._on_text(message.get("text") or "")
+
+
+# ---- 驾驶员 ----
+
+@dataclass(frozen=True)
+class Move:
+    """驾驶员的一次决定。"""
+
+    steps: Sequence[Dict[str, Any]]
+    on: Frame  # 坐标是照哪张画面定的
+    instead: bool = False  # 真：前面没做完的不要了，直接做这个
+
+
+class Driver(Protocol):
+    """看着画面流操作的一方。frames 只给最新的画面，想得慢就自动跳帧；不再给动作就是做完了。"""
+
+    def drive(self, frames: AsyncIterator[Frame], goal: str) -> AsyncIterator[Move]: ...
+
+
+async def drive(live: Live, driver: Driver, goal: str) -> Done:
+    """让驾驶员一直开到做完。暂停、断线、哪一步没做成都会停下来交回去，不会自己重试。"""
+    sent: List["asyncio.Future[Done]"] = []
+
+    def problem() -> Optional[Done]:
+        if live.paused:
+            return Done(False, PAUSED[live.paused])
+        return next((future.result() for future in sent if future.done() and not future.result().ok), None)
+
+    moves = driver.drive(live.frames(lambda: problem() is not None), goal)
+    try:
+        async for move in moves:
+            if move.instead and any(not future.done() for future in sent):
+                live.cancel("换了别的动作")
+                sent = []
+            if found := problem():
+                return found
+            sent = [future for future in sent if not future.done()]
+            sent.append(live.send_act(move.steps, move.on))
+        if sent:
+            await asyncio.wait(sent)
+        return problem() or (Done(False, live.reason) if live.state == "ended" else Done(True))
+    except LiveError as exc:
+        return Done(False, str(exc))
+    finally:
+        if any(not future.done() for future in sent):
+            live.cancel("驾驶员停了")
+        if close := getattr(moves, "aclose", None):
+            await close()
