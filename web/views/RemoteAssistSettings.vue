@@ -25,6 +25,15 @@
         <label class="block space-y-1.5"><span class="text-sm font-medium">聊天里发起，最长多少分钟</span>
           <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
           <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
+        <details class="rounded-md border p-3">
+          <summary class="cursor-pointer text-sm font-medium">防捣乱的上限</summary>
+          <p class="mt-1 text-xs text-muted-foreground">下载链接和配对入口谁都能碰到，这几项防有人乱试、占满。平时不用改</p>
+          <div class="mt-3 grid gap-3 sm:grid-cols-2">
+            <label v-for="item in limits" :key="item.key" class="block space-y-1.5"><span class="text-xs font-medium">{{ item.label }}</span>
+              <input v-model.number="config[item.key]" type="number" :min="item.min" :max="item.max" :class="field" @input="dirty = true" />
+              <span class="block text-xs text-muted-foreground">{{ item.min }} 到 {{ item.max }}，默认 {{ defaults[item.key] }}</span></label>
+          </div>
+        </details>
         <div class="rounded-md border p-3 text-sm text-muted-foreground">
           网页上新建的协助是隐私会话，聊天内容到时整个删掉。在聊天里发起的，查到的内容会和平常的聊天一样留在那个聊天的记录里，在群里发起时群友也可能看到她说的结果。不管哪种，操作记录和截图都留 30 天。
         </div>
@@ -42,7 +51,10 @@ defineProps<{ currentFile?: string }>()
 const API = '/v1/plugins/remote_assist/config'
 const button = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-50'
 const field = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-const config = ref<{ site_url: string; operator: string; minutes: number } | null>(null)
+type Config = { site_url: string; operator: string; minutes: number; [limit: string]: string | number }
+const config = ref<Config | null>(null)
+const defaults = ref<Partial<Config>>({})
+const limits = ref<{ key: string; label: string; min: number; max: number }[]>([])
 const range = ref([10, 480])
 const site = ref('')
 const problem = ref('')
@@ -56,6 +68,8 @@ async function run(work: Promise<{ data: any }>, failed: string) {
   try {
     const { data } = await work
     config.value = data.config
+    defaults.value = data.defaults
+    limits.value = data.limits
     range.value = data.minutes_range
     site.value = data.site
     problem.value = data.site_problem

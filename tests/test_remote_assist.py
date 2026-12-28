@@ -5,7 +5,9 @@ import base64
 import hashlib
 import json
 import sqlite3
+import struct
 import time
+import zlib
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -15,11 +17,20 @@ import pytest
 from app.runtime import paths
 from conftest import ALL_ASK, C, answer, connect, join, load
 
+
+
+def picture(width, height):
+    """头里写着这么大的 PNG，一位一个像素，内容是空的。"""
+    def part(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)) + part(b"IDAT", zlib.compress(b"\0")) + part(b"IEND", b"")
+
+
 load()
 from remote_assist_plugin_under_test.backend import api, broker, chat, config, place, program, store  # noqa: E402
 from remote_assist_plugin_under_test.backend.tools import RemoteComputerTool  # noqa: E402
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+PNG = picture(4, 4)
 URL = "/api/v1/remote-assist"
 
 
@@ -68,7 +79,7 @@ async def test_the_program_is_told_why(web):
 @pytest.mark.asyncio
 async def test_codes_expire_and_cannot_be_guessed(web, monkeypatch):
     made = (await web.post(URL, json={"name": "甲", "operator": "乙"})).json()
-    for _ in range(api.TRIES_PER_IP):
+    for _ in range(config.RemoteAssistConfig().tries_per_source):
         assert (await web.post(f"{C}/look", json={"code": "AAAA-AAAA"})).status_code == 404
     assert (await web.post(f"{C}/join", json={"code": made["code"], "protocol": 2})).status_code == 429
     api._wrong.clear()
@@ -309,7 +320,10 @@ async def test_only_the_pinned_program_is_handed_out(web, monkeypatch):
     left = fake_release(monkeypatch, httpx.ConnectError("断网"), b"MZ-tampered", b"MZ1")
     offline = await web.get(url)
     assert offline.status_code == 503 and "过一会儿再试" in offline.json()["detail"]
+    assert (await web.get(url)).status_code == 503 and len(left) == 2  # 刚失败过，先不再往外连
+    monkeypatch.setattr(program, "_failed", None)
     assert (await web.get(url)).status_code == 503 and not program.cached().exists()  # 被换过的不存也不发
+    monkeypatch.setattr(program, "_failed", None)
     several = await asyncio.gather(*(web.get(url) for _ in range(3)))
     assert [got.content for got in several] == [b"MZ1"] * 3 and not left  # 只下了一次
     program.cached().write_bytes(b"MZ-changed")
@@ -319,7 +333,7 @@ async def test_only_the_pinned_program_is_handed_out(web, monkeypatch):
 @pytest.mark.asyncio
 async def test_strangers_behind_the_same_proxy_do_not_lock_everyone_out(web, monkeypatch):
     monkeypatch.setattr(web._transport, "client", ("127.0.0.1", 0))  # 代理没带真实地址，所有人都长这样
-    for _ in range(api.TRIES_PER_IP + 1):
+    for _ in range(30):
         assert (await web.post(f"{C}/look", json={"code": "AAAA-AAAA"})).status_code == 404
     await connect(web)
 

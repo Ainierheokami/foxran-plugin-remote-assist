@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from pathlib import Path
+from typing import Dict, Optional
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
@@ -15,12 +16,28 @@ logger = setup_logger(__name__)
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "config_template.yaml"
 FILE = "remote_assist.yaml"
 MIN_MINUTES, MAX_MINUTES = 10, 8 * 60
+# 防恶意的几个上限：设置项 -> (名字, 最小, 最大)。默认值在下面的类里
+LIMITS: Dict[str, tuple[str, int, int]] = {
+    "max_open": ("同时最多几次协助", 1, 200),
+    "tries_per_source": ("每个来源十分钟能输错几次配对码", 3, 100),
+    "downloads_per_source": ("每个来源十分钟能下载几次程序", 5, 1000),
+    "downloads_at_once": ("同时最多几个人在下载", 2, 500),
+    "screenshots_mb": ("截图最多占多少 MB", 100, 1_000_000),
+}
 
 
 class RemoteAssistConfig(BaseModel):
     site_url: str = ""
     operator: str = ""
     minutes: int = 120
+    max_open: int = 20
+    tries_per_source: int = 10
+    downloads_per_source: int = 30
+    downloads_at_once: int = 30
+    screenshots_mb: int = 2048
+
+
+_read: Optional[tuple[tuple, RemoteAssistConfig]] = None
 
 
 def _path() -> Path:
@@ -32,14 +49,20 @@ def _path() -> Path:
 def load_config() -> RemoteAssistConfig:
     from app.utils.yaml_utils import load_yaml_file
 
+    global _read
     path = _path()
-    if not path.exists():
-        return RemoteAssistConfig()
     try:
-        return validate(load_yaml_file(path) or {})
-    except Exception as exc:
-        logger.warning("读取 %s 失败，用默认值：%s", path, exc)
+        stat = path.stat()
+    except OSError:
         return RemoteAssistConfig()
+    key = (path, stat.st_mtime_ns, stat.st_size)
+    if _read is None or _read[0] != key:  # 不登录的请求也要看上限，没改过就不重读
+        try:
+            _read = (key, validate(load_yaml_file(path) or {}))
+        except Exception as exc:
+            logger.warning("读取 %s 失败，用默认值：%s", path, exc)
+            _read = (key, RemoteAssistConfig())
+    return _read[1].model_copy()
 
 
 def _site_problem(url: str) -> str:
@@ -76,6 +99,9 @@ def validate(raw: dict) -> RemoteAssistConfig:
         raise ValueError("协助人名字最多 30 个字")
     if not MIN_MINUTES <= cfg.minutes <= MAX_MINUTES:
         raise ValueError(f"默认时长是 {MIN_MINUTES} 到 {MAX_MINUTES} 分钟")
+    for key, (label, low, high) in LIMITS.items():
+        if not low <= getattr(cfg, key) <= high:
+            raise ValueError(f"「{label}」是 {low} 到 {high}")
     return cfg
 
 

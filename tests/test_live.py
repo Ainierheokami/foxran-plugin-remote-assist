@@ -375,7 +375,7 @@ async def test_bad_hello(stage, monkeypatch):
             if first is not None:
                 await ws.send(first if isinstance(first, str) else json.dumps(first, ensure_ascii=False))
             assert await closed_with(ws) == 1008, first
-    assert stage.live.current(stage.assist["id"]).state == "calling" and stage.live._greeting == 0
+    assert stage.live.current(stage.assist["id"]).state == "calling" and stage.live._greeting == {}
     starting.cancel()
     await asyncio.gather(starting, return_exceptions=True)
     assert stage.live.current(stage.assist["id"]) is None

@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import json
 import re
 import time
 import uuid
-from collections import deque
-from typing import Any, Deque, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
+from starlette.requests import ClientDisconnect
 
 from app.api.endpoints.auth import get_current_user_id, require_auth
 from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
 from app.logger import setup_logger
 
-from . import broker, config, notify, program, store
+from . import broker, config, limits, notify, program, store
 
 logger = setup_logger(__name__)
 
@@ -47,11 +47,20 @@ DOWNLOAD = "/api/remote-assist/download"
 DEBUG = "/api/debug/assists"
 PROTOCOL = 2
 
-MAX_BODY = 9_000_000
-# 猜配对码：按 IP 限次，再加一道全局的（换 IP 也没用）。码有八千多亿种、十分钟就作废，全局放到三千次也猜不中，
-# 定小了反而让人故意输错几次就能挡住所有客户
-TRIES_PER_IP, TRIES_TOTAL, TRY_SECONDS = 10, 3000, 600
-_wrong: Deque[tuple[float, str]] = deque(maxlen=TRIES_TOTAL)
+# 请求体最大多少字节、最久收多少秒。没报身份的只收得下一个配对码和电脑信息；截图大、对方上传可能慢，给到客户端自己的超时
+SMALL, BIG = (16_000, 15.0), (9_000_000, 90.0)
+# 猜配对码按来源限次，不设全局的：码有 31^8（八千五百多亿）种、十分钟作废，一秒猜一千次、连猜十分钟也只有百万分之一的机会；
+# 设了全局的，一个人一秒乱试几次就能把所有客户挡在外面
+TRY_SECONDS = 600
+_wrong = limits.Tally(TRY_SECONDS)
+_downloads = limits.Tally(TRY_SECONDS)
+_downloading = limits.Slots()
+DOWNLOADS_EACH, DOWNLOAD_SECONDS = 6, 300.0  # 一个来源同时几个（有的下载器会分几段下）；一次最久多少秒
+# 一个令牌一分钟最多几个请求：平常一两个，忙的时候一秒也不到一个。同时在传的结果，每个令牌两个、一共八个，每个最多占三十来 MB 内存
+CALLS_A_MINUTE, RESULTS_EACH, RESULTS_TOTAL = 240, 2, 8
+_calls = limits.Tally(60)
+_sending = limits.Slots()
+TOO_MANY = "同时进行的协助太多了。先到网页「远程协助」结束几次不用的，或者在「设置 → 远程协助」调大「同时最多几次协助」"
 
 
 def _shown(assist: Dict[str, Any]) -> Dict[str, Any]:
@@ -98,6 +107,8 @@ async def create_assist(body: AssistCreate, user_id: str = Depends(get_current_u
     """每次协助单独开一个隐私会话：别人电脑里的内容不进长期记忆，也串不到别的协助里。"""
     if body.device_id and not any(item["id"] == body.device_id for item in await asyncio.to_thread(store.list_devices)):
         raise HTTPException(status_code=404, detail="没有这台电脑")
+    if await asyncio.to_thread(store.open_count) >= config.load_config().max_open:
+        raise HTTPException(status_code=409, detail=TOO_MANY)
     session_id = str(uuid.uuid4())
     await create_session(CreateSessionRequest(session_id=session_id, title=f"协助：{body.name.strip()}", privacy=PrivacyRequest(enabled=True)), user_id)
     assist, code = await asyncio.to_thread(store.create, body.name.strip(), body.operator.strip(), body.minutes, session_id, body.device_id)
@@ -152,7 +163,7 @@ def assist_image(assist_id: str, op_id: str, _: bool = Depends(require_auth)):
     path = store.folder(assist_id) / found["image"] if found and found["assist_id"] == assist_id and found["image"] else None
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="没有这张图")
-    return FileResponse(path, headers={"Cache-Control": "private, no-store"})
+    return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 # ---- 设置 ----
@@ -164,7 +175,8 @@ class ConfigUpdate(BaseModel):
 def _config_payload(current: config.RemoteAssistConfig) -> Dict[str, Any]:
     site, problem = config.site()
     return {"config": current.model_dump(), "defaults": config.RemoteAssistConfig().model_dump(), "site": site, "site_problem": problem,
-            "minutes_range": [config.MIN_MINUTES, config.MAX_MINUTES]}
+            "minutes_range": [config.MIN_MINUTES, config.MAX_MINUTES],
+            "limits": [{"key": key, "label": label, "min": low, "max": high} for key, (label, low, high) in config.LIMITS.items()]}
 
 
 @router.get("/api/v1/plugins/remote_assist/config")
@@ -210,8 +222,14 @@ async def debug_assist_op(assist_id: str, body: AssistOp, _: bool = Depends(requ
 # ---- 客户电脑上的程序 ----
 
 def _program_name(request: Request) -> str:
-    """把服务器地址写进文件名，对方打开就不用再填。只认这次访问用的地址，不收参数：不然别人能拿本站的链接发出连去别处的程序。"""
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host", "")).split(",")[0].strip()
+    """把服务器地址写进文件名，对方打开就不用再填。设置里填了网址就用它；没填才看这次访问用的地址，那是请求头里来的。
+    不收参数：不然别人能拿本站的链接发出连去别处的程序。"""
+    if site := config.load_config().site_url:
+        parts = urlsplit(site)
+        host, secure = parts.netloc, parts.scheme == "https"
+    else:
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host", "")).split(",")[0].strip()
+        secure = "https" in (request.headers.get("x-forwarded-proto", "").split(",")[0].strip(), request.url.scheme)
     match = re.fullmatch(r"([A-Za-z0-9.-]{1,200})(?::(\d{1,5}))?", host)
     if match is None:
         return "Foxran-Assist.exe"
@@ -220,17 +238,38 @@ def _program_name(request: Request) -> str:
         local = ipaddress.ip_address(name).is_private
     except ValueError:
         local = name == "localhost"
-    secure = "https" in (request.headers.get("x-forwarded-proto", "").split(",")[0].strip(), request.url.scheme)
     return f"Foxran-Assist@{'http+' if local and not secure else ''}{name}{f'+{port}' if port else ''}.exe"
 
 
-@router.get(f"{DOWNLOAD}/windows")
+class _Program(FileResponse):
+    """真的开始发时才占位，发完、断开或太久就放开。"""
+
+    who, total = "", 0
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            with _downloading.hold(self.who, DOWNLOADS_EACH, self.total):
+                await asyncio.wait_for(super().__call__(scope, receive, send), DOWNLOAD_SECONDS)
+        except limits.Busy:
+            await JSONResponse({"detail": "现在下载的人太多，过一会儿再试"}, status_code=503, headers={"Retry-After": "30"})(scope, receive, send)
+        except asyncio.TimeoutError:
+            logger.info("[远程协助] 有人下载程序太慢，断开了")
+
+
+@client.get(f"{DOWNLOAD}/windows")
 async def download_program(request: Request):
+    who, settings = limits.source(request), config.load_config()
+    if who:
+        if _downloads.count(who) >= settings.downloads_per_source:
+            raise HTTPException(status_code=429, detail="下载的次数太多，过十分钟再来")
+        _downloads.add(who)
     try:
         path = await program.ready()
     except program.Unavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return FileResponse(path, filename=_program_name(request), media_type="application/vnd.microsoft.portable-executable", headers={"Cache-Control": "no-store"})
+    reply = _Program(path, filename=_program_name(request), media_type="application/vnd.microsoft.portable-executable", headers={"Cache-Control": "no-store"})
+    reply.who, reply.total = who, settings.downloads_at_once
+    return reply
 
 
 class Look(BaseModel):
@@ -256,67 +295,78 @@ class Result(BaseModel):
     image: str = ""
 
 
-async def _body(request: Request, model: Any) -> Any:
-    """这些接口谁都能调，先限住大小再解析。"""
-    data = bytearray()
-    async for chunk in request.stream():
-        data += chunk
-        if len(data) > MAX_BODY:
-            raise HTTPException(status_code=413, detail="内容太大")
+async def _body(request: Request, model: Any, limit: Optional[tuple[int, float]] = None) -> Any:
+    """这些接口谁都能调，先限住大小和时间再解析。"""
+    most, seconds = limit or SMALL
+
+    async def read() -> bytearray:
+        data = bytearray()
+        async for chunk in request.stream():
+            data += chunk
+            if len(data) > most:
+                raise HTTPException(status_code=413, detail="内容太大")
+        return data
+
     try:
-        return model.model_validate(json.loads(bytes(data) or b"{}"))
-    except (ValueError, ValidationError) as exc:
+        return model.model_validate(limits.read_json(await asyncio.wait_for(read(), seconds) or b"{}"))
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=408, detail="传得太慢，再试一次") from exc
+    except (ValueError, ClientDisconnect) as exc:  # pydantic 的 ValidationError 也是 ValueError
         raise HTTPException(status_code=400, detail="请求格式不对") from exc
 
 
-def _is_public(ip: str) -> bool:
-    try:
-        return ipaddress.ip_address(ip).is_global
-    except ValueError:
-        return False
-
-
-def _slow_down(request: Request) -> str:
-    ip, since = request.client.host if request.client else "", time.time() - TRY_SECONDS
-    recent = [who for at, who in list(_wrong) if at > since]
-    # 反向代理没把真实地址带过来时，所有人看着都是同一个内网地址，不能算在一个人头上
-    if (_is_public(ip) and recent.count(ip) >= TRIES_PER_IP) or len(recent) >= TRIES_TOTAL:
+def _may_guess(who: str) -> None:
+    if who and _wrong.count(who) >= config.load_config().tries_per_source:
         raise HTTPException(status_code=429, detail="试的次数太多，过十分钟再来")
-    return ip
 
 
-def _bad_code(ip: str) -> HTTPException:
-    _wrong.append((time.time(), ip))
-    return HTTPException(status_code=404, detail="配对码不对或已过期，请重新索取")
+async def _try_code(who: str, code: str, look: Any) -> Any:
+    """拿配对码去查，猜错的记一次。先记上再查、猜对了退回：查完才记的话，同时来一大批就都漏过去了。"""
+    _may_guess(who)
+    if who:
+        _wrong.add(who)
+    found = await asyncio.to_thread(look) if store.could_be(store.clean_code(code)) else None
+    if found is None:
+        raise HTTPException(status_code=404, detail="配对码不对或已过期，请重新索取")
+    if who:
+        _wrong.give_back(who)
+    return found
 
 
 async def _client(request: Request) -> Dict[str, Any]:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    assist = await asyncio.to_thread(store.by_token, token.strip()) if scheme.lower() == "bearer" else None
+    token = token.strip()
+    assist = None
+    if scheme.lower() == "bearer" and store.could_be(token):
+        if _calls.count(token) >= CALLS_A_MINUTE:
+            raise HTTPException(status_code=503, detail="请求太密，过一会儿再试")  # 客户端见到 4xx 会放弃这次结果，5xx 会重试
+        assist = await asyncio.to_thread(store.by_token, token)
     if assist is None:
         raise HTTPException(status_code=410, detail="协助已经结束")
+    _calls.add(token)
     return assist
 
 
 @client.post(f"{CLIENT}/look")
 async def client_look(request: Request):
     """同意之前先给对方看：谁要连、多久。能做什么由对方自己选。"""
-    ip = _slow_down(request)
-    assist = await asyncio.to_thread(store.by_code, (await _body(request, Look)).code)
-    if assist is None:
-        raise _bad_code(ip)
+    who = limits.source(request)
+    _may_guess(who)
+    body = await _body(request, Look)
+    assist = await _try_code(who, body.code, lambda: store.by_code(body.code))
     return {"operator": assist["operator"], "minutes": assist["minutes"], "protocol": PROTOCOL}
 
 
 @client.post(f"{CLIENT}/join")
 async def client_join(request: Request):
-    ip, body = _slow_down(request), await _body(request, Join)
+    who = limits.source(request)
+    _may_guess(who)
+    body = await _body(request, Join)
     if body.protocol != PROTOCOL:
         raise HTTPException(status_code=400, detail="程序和服务器的版本对不上，请用说明里的链接重新下载一次")
-    joined = await asyncio.to_thread(store.join, body.code, {key[:30]: value[:200] for key, value in body.info.items()}, body.device)
-    if joined is None:
-        raise _bad_code(ip)
-    assist, token = joined
+    # notice 是服务器自己写的提醒，不收对方报来的
+    info = {key[:30]: value[:200] for key, value in body.info.items() if key != "notice"}
+    assist, token = await _try_code(who, body.code, lambda: store.join(body.code, info, body.device))
     broker.set_allow(assist["id"], body.allow)
     broker.touch(assist["id"])
     logger.info("[远程协助] %s 连上了", assist["id"])
@@ -340,9 +390,12 @@ async def client_poll(request: Request):
 @client.post(f"{CLIENT}/result")
 async def client_result(request: Request):
     assist = await _client(request)
-    body = await _body(request, Result)
     try:
-        return {"ok": await broker.finish(assist["id"], body.op_id, body.state, body.text, body.image)}
+        with _sending.hold(assist["id"], RESULTS_EACH, RESULTS_TOTAL):
+            body = await _body(request, Result, BIG)
+            return {"ok": await broker.finish(assist["id"], body.op_id, body.state, body.text, body.image)}
+    except limits.Busy as exc:
+        raise HTTPException(status_code=503, detail="前面的结果还没传完，过一会儿再试") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

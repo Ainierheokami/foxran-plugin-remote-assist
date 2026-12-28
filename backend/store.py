@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from app.runtime import paths
 
@@ -22,6 +22,8 @@ CODE_SECONDS = 10 * 60
 KEEP_SECONDS = 30 * 86400
 OPEN = ("queued", "sent")
 _lock = threading.Lock()
+# 每个库里还有效的配对码和令牌的哈希。不在里面的不用开库：乱试的请求再多也只是查一次内存
+_alive: Dict[Path, Set[str]] = {}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS assists (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, operator TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', minutes INTEGER NOT NULL, session_id TEXT NOT NULL,
@@ -46,8 +48,17 @@ def folder(assist_id: str) -> Path:
     return paths.DATA_DIR / "remote_assist" / assist_id
 
 
+def images_size() -> int:
+    """所有截图一共多少字节。"""
+    return sum(path.stat().st_size for path in (paths.DATA_DIR / "remote_assist").glob("*/*") if path.is_file())
+
+
+def _file() -> Path:
+    return paths.DATA_DIR / "remote_assist.db"
+
+
 def _connect() -> sqlite3.Connection:
-    path = paths.DATA_DIR / "remote_assist.db"
+    path = _file()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
@@ -61,7 +72,20 @@ def _connect() -> sqlite3.Connection:
 
 
 def _hash(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+
+def could_be(secret: str) -> bool:
+    """这个配对码或令牌有没有可能是对的。不碰数据库，还没读过库时一律说可能。"""
+    alive = _alive.get(_file())
+    return alive is None or _hash(secret) in alive
+
+
+def _remember(db: sqlite3.Connection, *hashes: str) -> None:
+    """拿着 _lock 时调。"""
+    if _file() not in _alive:
+        _alive[_file()] = {value for row in db.execute("SELECT code_hash, token_hash FROM assists WHERE state!='ended'") for value in row if value}
+    _alive[_file()].update(hashes)
 
 
 def clean_code(code: str) -> str:
@@ -104,6 +128,7 @@ def create(name: str, operator: str, minutes: int, session_id: str, device_id: s
         db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?)",
                    (assist_id, name, operator, minutes, session_id, now, _hash(code), now + CODE_SECONDS, device_id,
                     json.dumps(starter, ensure_ascii=False) if starter else ""))
+        _remember(db, _hash(code))
     found = get(assist_id)
     assert found is not None
     return found, code
@@ -112,6 +137,7 @@ def create(name: str, operator: str, minutes: int, session_id: str, device_id: s
 def _one(where: str, *values: Any) -> Optional[Dict[str, Any]]:
     with _lock, closing(_connect()) as db, db:
         _expire(db)
+        _remember(db)
         return _assist(db.execute(f"SELECT * FROM assists WHERE {where}", values).fetchone())
 
 
@@ -129,6 +155,13 @@ def by_code(code: str) -> Optional[Dict[str, Any]]:
 
 def by_token(token: str) -> Optional[Dict[str, Any]]:
     return _one("state='connected' AND token_hash=?", _hash(token)) if token else None
+
+
+def open_count() -> int:
+    """等着连接的和连着的有几次。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        return int(db.execute("SELECT COUNT(*) FROM assists WHERE state!='ended'").fetchone()[0])
 
 
 def list_assists() -> List[Dict[str, Any]]:
@@ -178,6 +211,7 @@ def join(code: str, info: Dict[str, Any], device_key: str = "") -> Optional[tupl
                          (_hash(token), json.dumps(info, ensure_ascii=False), now, now, _hash(clean_code(code)))).fetchone()
         if row is not None:
             row = _recognise(db, row, info, device_key, now)
+            _remember(db, _hash(token))
     found = _assist(row)
     return (found, token) if found else None
 
@@ -240,6 +274,7 @@ def purge() -> int:
         _expire(db)
         old = [row[0] for row in db.execute("SELECT id FROM assists WHERE state='ended' AND ended_at<CASE WHEN connected_at IS NULL THEN ? ELSE ? END",
                                                (time.time() - 86400, time.time() - KEEP_SECONDS))]
+        _alive.pop(_file(), None)  # 顺便丢掉已经结束的，下次用到再读
     for item in old:
         delete(item)
     return len(old)

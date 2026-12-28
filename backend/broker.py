@@ -9,13 +9,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import io
 import json
+import shutil
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from PIL import Image
+
 from app.logger import setup_logger
 
-from . import store
+from . import config, limits, store
 
 logger = setup_logger(__name__)
 
@@ -23,6 +27,7 @@ POLL_SECONDS = 25.0
 OFFLINE_SECONDS = 70.0
 MAX_TEXT = 200_000
 MAX_IMAGE = 6_000_000
+MAX_PIXELS = 40_000_000  # 比一块 8K 屏大一点；十几 KB 的图也能声称有几亿像素，解开就把内存撑爆
 CONSENT_SECONDS = 60
 MAX_RUN_SECONDS = 600
 LIVE_AGAIN_SECONDS = 2.0
@@ -61,6 +66,7 @@ _allow: Dict[str, Dict[str, str]] = {}
 _waiting: Dict[str, asyncio.Event] = {}
 _turn: Dict[str, asyncio.Lock] = {}
 _told: Dict[str, tuple[Any, float]] = {}
+_polls: Dict[str, int] = {}  # 每次协助最新的是第几个 poll
 
 
 def _bell(key: str) -> asyncio.Event:
@@ -212,13 +218,19 @@ def _live_due(assist_id: str) -> tuple[Optional[Dict[str, Any]], float]:
 
 
 async def poll(assist_id: str, have: List[str], seconds: Optional[float] = None) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """客户端来问有没有事做，返回（要做的事, 要开的实时操控）；都没有就挂着等一会儿。"""
+    """客户端来问有没有事做，返回（要做的事, 要开的实时操控）；都没有就挂着等一会儿。
+
+    一次协助只留最新的一个：对方断线重来时旧的还挂着，也免得有人拿一个令牌挂几千个。"""
     until = time.monotonic() + (POLL_SECONDS if seconds is None else seconds)
     bell = _bell(assist_id)
+    mine = _polls[assist_id] = _polls.get(assist_id, 0) + 1
+    bell.set()
     while True:
         touch(assist_id)
         bell.clear()  # 先清再查：查完之后新来的不会漏
         found = await asyncio.to_thread(store.next_op, assist_id, have)
+        if _polls.get(assist_id) != mine:  # 刚取到的那件会再发给新的那个
+            return None, None
         live, again = _live_due(assist_id)
         left = until - time.monotonic()
         if found is not None or live is not None or left <= 0:
@@ -232,8 +244,12 @@ async def poll(assist_id: str, have: List[str], seconds: Optional[float] = None)
             await asyncio.wait_for(bell.wait(), min(left, again))
         except asyncio.TimeoutError:
             pass
-        if _waiting.get(assist_id) is not bell:  # 结束了，或者插件停了
+        if _waiting.get(assist_id) is not bell or _polls.get(assist_id) != mine:  # 结束了，插件停了，或者又来了一个
             return None, None
+
+
+class _Full(Exception):
+    """截图占满了设置里给的地方。"""
 
 
 def _save_image(assist_id: str, op_id: str, data: str) -> str:
@@ -244,6 +260,14 @@ def _save_image(assist_id: str, op_id: str, data: str) -> str:
     suffix = ".png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg" if raw.startswith(b"\xff\xd8\xff") else ""
     if not suffix or len(raw) > MAX_IMAGE:
         raise ValueError("只收 6MB 以内的 PNG 或 JPEG")
+    try:
+        width, height = Image.open(io.BytesIO(raw), formats=["PNG", "JPEG"]).size  # 只读头，不解码
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("图片内容不对") from exc
+    if width * height > MAX_PIXELS:
+        raise ValueError("图片太大")
+    if store.images_size() + len(raw) > config.load_config().screenshots_mb * 1_000_000:
+        raise _Full
     target = store.folder(assist_id)
     target.mkdir(parents=True, exist_ok=True)
     (target / f"{op_id}{suffix}").write_bytes(raw)
@@ -260,17 +284,23 @@ async def finish(assist_id: str, op_id: str, state: str, text: str = "", image: 
         raise ValueError("这件事不该有图片")
     if found["kind"] == "request" and state == "done":
         try:
-            given = json.loads(text)
+            given = limits.read_json(text)
         except ValueError:
             given = None
         if not isinstance(given, dict):
             raise ValueError("text 要是新的权限，写成 JSON")
         set_allow(assist_id, given)  # 不等下一次 poll，马上就能接着做
         text = json.dumps(allow(assist_id))
-    name = await asyncio.to_thread(_save_image, assist_id, op_id, image) if image else ""
+    try:
+        name = await asyncio.to_thread(_save_image, assist_id, op_id, image) if image else ""
+    except _Full:
+        logger.warning("[远程协助] 截图占满了设置里的上限，没有收新的")
+        name, state, text = "", "failed", "服务器存截图的地方满了。到网页「远程协助」删掉旧记录，或在「设置 → 远程协助」调大「截图最多占多少 MB」"
     if len(text) > MAX_TEXT:
         text = f"{text[:MAX_TEXT]}\n（太长，后面的没有传回来）"
     saved = await asyncio.to_thread(store.finish_op, op_id, assist_id, state, text, name)
+    if name and not saved and await asyncio.to_thread(store.op, op_id) is None:  # 存图的时候记录被删了，别留下没人管的图
+        await asyncio.to_thread(shutil.rmtree, store.folder(assist_id), True)
     if bell := _waiting.get(op_id):
         bell.set()
     return saved
@@ -282,7 +312,7 @@ async def end(assist_id: str, reason: str) -> None:
     for key in (*pending, assist_id):
         if bell := _waiting.pop(key, None):
             bell.set()
-    for kept in (_seen, _allow, _turn, _told):
+    for kept in (_seen, _allow, _turn, _told, _polls):
         kept.pop(assist_id, None)
     try:
         end_live(assist_id, reason)

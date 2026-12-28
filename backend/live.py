@@ -22,14 +22,16 @@ from fastapi import APIRouter, WebSocket
 
 from app.logger import setup_logger
 
-from . import broker, store
+from . import broker, limits, store
 
 logger = setup_logger(__name__)
 router = APIRouter(tags=["远程协助"])
 
 PATH = "/remote-assist/live"
 HELLO_SECONDS = 5.0
-MAX_GREETING = 20  # 还没报上令牌的连接最多同时这么多
+# 还没报上令牌的连接最多同时这么多。满了请最早的走，不是不让新的进：正常的一连上就报，不会等到被请走；
+# 不让新的进的话，几十条不说话的连接就能把所有人挡住
+MAX_GREETING, GREETING_EACH = 30, 5
 CALL_SECONDS = 40.0  # 等对方的程序来连
 ASK_SECONDS = 90.0  # 等对方点同意
 REPLY_SECONDS = 10.0  # 换画面、列窗口的回话
@@ -43,6 +45,7 @@ MAX_HEADER = 4_096
 MAX_TEXT = 128_000
 MAX_SIDE = 2_560
 MAX_MESSAGES = 120  # 每秒最多几条
+MAX_BYTES = 30_000_000  # 每秒最多收多少，超了先不读，让对方自己慢下来。15 帧的 1280 画面大约 2–3 MB
 MAX_OUT = 500  # 发不出去的攒到这么多就断开
 MAX_PENDING = 30
 
@@ -480,7 +483,7 @@ class Live:
         if old is not None:
             self._drop_acts("对方重新连了一次，不知道做到哪了，先看看画面")
             self._drop_replies("对方重新连了一次，再试一次")
-            old.finish()
+            old.stuck.set()  # 旧的多半已经断了，不等它把话发完
         self.state, self.paused = "asking", ""
         link.send(t="start", id=self.id, title=self.title, control=self.control, view=self.view)
         self._ring()
@@ -561,8 +564,8 @@ def _json(text: Union[str, bytes], limit: int) -> Dict[str, Any]:
     if len(text) > limit:
         raise _BadClient("消息太大")
     try:
-        found = json.loads(text)
-    except (ValueError, RecursionError) as exc:
+        found = limits.read_json(text)
+    except ValueError as exc:
         raise _BadClient("不是 JSON") from exc
     if not isinstance(found, dict):
         raise _BadClient("不是 JSON 对象")
@@ -588,7 +591,7 @@ def _split(data: bytes) -> tuple[Dict[str, Any], bytes]:
 
 
 _lives: Dict[str, Live] = {}
-_greeting = 0
+_greeting: Dict["asyncio.Task[Optional[Live]]", str] = {}  # 正在核对的连接 -> 来源，先来的在前
 
 
 def current(assist_id: str) -> Optional[Live]:
@@ -610,6 +613,8 @@ def end_for(assist_id: str, reason: str) -> None:
 
 async def shutdown() -> None:
     """插件停用：告诉对方停了，给一点时间把话发出去。"""
+    for greet in list(_greeting):
+        greet.cancel()
     if _lives:
         for assist_id in list(_lives):
             end_for(assist_id, "服务器停了")
@@ -644,19 +649,23 @@ async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, c
 
 @router.websocket(PATH)
 async def live_socket(ws: WebSocket) -> None:
-    global _greeting
-    if _greeting >= MAX_GREETING:
-        await ws.close(1013)
-        return
-    _greeting += 1
+    who = limits.source(ws)
+    same = [greet for greet, its in _greeting.items() if who and its == who]
+    if len(same) >= GREETING_EACH or len(_greeting) >= MAX_GREETING:
+        oldest = same[0] if len(same) >= GREETING_EACH else next(iter(_greeting))
+        _greeting.pop(oldest)
+        oldest.cancel()
+    greet = asyncio.create_task(_greet(ws))
+    _greeting[greet] = who
     try:
-        await ws.accept()
-        live = await _greet(ws)
+        await asyncio.wait([greet])
     finally:
-        _greeting -= 1
-    if live is None:
-        with suppress(Exception):
-            await ws.close(1008)
+        _greeting.pop(greet, None)
+        greet.cancel()
+    # 被请走的回 1013，客户端会再连；1008 是不认，它就不再连了
+    live = None if greet.cancelled() or greet.exception() else greet.result()
+    if live is None or _lives.get(live.assist_id) is not live:  # 核对完到这里之间可能刚好结束了
+        await _close(ws, 1013 if greet.cancelled() else 1008)
         return
     link = _Link(ws)
     live._attach(link)
@@ -675,19 +684,25 @@ async def live_socket(ws: WebSocket) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         live._detach(link)
-        with suppress(Exception):
-            await ws.close(code)
+        await _close(ws, code)
+
+
+async def _close(ws: WebSocket, code: int) -> None:
+    """对方不收数据时关连接也会一直等，所以限个时间。"""
+    with suppress(Exception):
+        await asyncio.wait_for(ws.close(code), 5.0)
 
 
 async def _greet(ws: WebSocket) -> Optional[Live]:
     """核对令牌和这一场的编号。"""
+    await ws.accept()
     try:
         message = await asyncio.wait_for(ws.receive(), HELLO_SECONDS)
         hello = _json(message.get("text") or "", MAX_HEADER)
     except (asyncio.TimeoutError, _BadClient):
         return None
     token = hello.get("token")
-    if hello.get("t") != "hello" or not isinstance(token, str):
+    if hello.get("t") != "hello" or not isinstance(token, str) or not store.could_be(token):
         return None
     assist = await asyncio.to_thread(store.by_token, token)
     live = _lives.get(assist["id"]) if assist else None
@@ -695,7 +710,7 @@ async def _greet(ws: WebSocket) -> Optional[Live]:
 
 
 async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
-    since, count = time.monotonic(), 0
+    since, count, size = time.monotonic(), 0, 0
     while live._link is link:
         try:
             message = await asyncio.wait_for(ws.receive(), QUIET_SECONDS if live.state == "ready" else ASK_SECONDS)
@@ -705,12 +720,15 @@ async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
             return
         now = time.monotonic()
         if now - since >= 2:
-            since, count = now, 0
+            since, count, size = now, 0, 0
         count += 1
         if count > MAX_MESSAGES * 2:
             raise _BadClient("消息太密")
         if (data := message.get("bytes")) is not None:
             live._on_frame(link, data)
+            size += len(data)
+            if size > MAX_BYTES * 2:
+                await asyncio.sleep(max(0.0, since + 2 - time.monotonic()))
         else:
             live._on_text(message.get("text") or "")
 

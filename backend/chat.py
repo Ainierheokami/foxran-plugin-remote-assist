@@ -12,7 +12,7 @@ from typing import Any, Optional
 from app.logger import setup_logger
 
 from . import broker, config, program, store
-from .api import invite
+from .api import TOO_MANY, invite
 
 logger = setup_logger(__name__)
 
@@ -116,8 +116,11 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
     before = await asyncio.to_thread(store.for_session, session_id)
     if before is not None and before["state"] == "connected":
         raise CannotStart(f"这个聊天正连着「{before['name']}」，要换一台先用 end 结束。")
+    replacing = before is not None and before["state"] == "waiting"
+    if await asyncio.to_thread(store.open_count) - replacing >= settings.max_open:
+        raise CannotStart(TOO_MANY)
     target = await _private_chat(session_ctx)
-    if before is not None and before["state"] == "waiting":
+    if replacing:
         await broker.end(before["id"], "重新发起了一次")
     assist, code = await asyncio.to_thread(store.create, name.strip()[:40], operator, minutes or settings.minutes, session_id,
                                              starter=_starter(session_ctx))

@@ -9,3 +9,18 @@ operator: ""
 
 # 在聊天里发起、没说多久时，最长协助多少分钟。
 minutes: 120
+
+# 下面几项防有人捣乱，平时不用改。
+
+# 同时最多几次协助（等着连接的也算）。
+max_open: 20
+
+# 每个来源（公网地址）十分钟能输错几次配对码。
+tries_per_source: 10
+
+# 每个来源十分钟能下载几次程序；同时最多几个人在下载。
+downloads_per_source: 30
+downloads_at_once: 30
+
+# 截图最多占多少 MB，满了就不再收新的截图。
+screenshots_mb: 2048

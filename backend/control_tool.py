@@ -45,7 +45,10 @@ _shown: "WeakKeyDictionary[Live, _Shown]" = WeakKeyDictionary()
 
 
 def _open(frame: Frame) -> Image.Image:
-    image = Image.open(io.BytesIO(frame.jpeg), formats=["JPEG"])
+    try:
+        image = Image.open(io.BytesIO(frame.jpeg), formats=["JPEG"])
+    except Image.DecompressionBombError as exc:  # 头里声称的大小太离谱，PIL 自己就不开
+        raise LiveError("对方发来的画面和说的大小不一样") from exc
     if image.size != (frame.w, frame.h):  # 先核对再解码，免得一张小文件解出巨大的图
         raise LiveError("对方发来的画面和说的大小不一样")
     return image

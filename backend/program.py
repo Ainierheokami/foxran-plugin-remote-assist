@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import time
 from pathlib import Path
+from typing import Any, Optional
 
 import httpx
 
@@ -20,7 +22,10 @@ VERSION = "1.2"
 SHA256 = "ad3cfb4c6a4a3c229059fcc254f9d37c313057b08e6bca5f8e7167ee67f9c1e0"
 URL = f"https://github.com/Ainierheokami/foxran-remote-assist/releases/download/v{VERSION}/FoxranAssist.exe"
 MAX_BYTES = 20_000_000
+RETRY_SECONDS = 30.0  # 刚失败过就先不再去下，免得来一个请求就往外连一次
 _lock = asyncio.Lock()
+_checked: Any = None  # 核对过的那份文件的样子，没变就不用每次重算
+_failed: Optional[tuple[float, str]] = None
 _warming: set[asyncio.Task[None]] = set()
 
 
@@ -33,7 +38,17 @@ def cached() -> Path:
 
 
 def _good(path: Path) -> bool:
-    return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == SHA256
+    global _checked
+    try:
+        stat = path.stat()
+        look = (path, SHA256, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        if _checked != look:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != SHA256:
+                return False
+            _checked = look
+    except OSError:
+        return False
+    return True
 
 
 async def _download() -> bytes:
@@ -58,18 +73,23 @@ def _save(data: bytes, target: Path) -> None:
 
 async def ready() -> Path:
     """本机有就直接给，没有才下载；同时来几个人只下一次。"""
+    global _failed
     target = cached()
     async with _lock:
         if await asyncio.to_thread(_good, target):
             return target
+        if _failed and time.monotonic() - _failed[0] < RETRY_SECONDS:
+            raise Unavailable(_failed[1])
         try:
             data = await _download()
         except httpx.HTTPError as exc:
             logger.warning("[远程协助] 下载客户端程序失败：%s", exc or type(exc).__name__)
-            raise Unavailable(f"服务器暂时拿不到程序，过一会儿再试。也可以从 {URL} 下载") from exc
+            _failed = (time.monotonic(), f"服务器暂时拿不到程序，过一会儿再试。也可以从 {URL} 下载")
+            raise Unavailable(_failed[1]) from exc
         if hashlib.sha256(data).hexdigest() != SHA256:
             logger.error("[远程协助] 客户端程序的校验值不对，没有保存：%s", URL)
-            raise Unavailable("下载到的程序和记录的不一致，为安全起见没有提供")
+            _failed = (time.monotonic(), "下载到的程序和记录的不一致，为安全起见没有提供")
+            raise Unavailable(_failed[1])
         await asyncio.to_thread(_save, data, target)
         logger.info("[远程协助] 客户端程序 %s 已下载", VERSION)
         return target
