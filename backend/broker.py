@@ -19,7 +19,7 @@ from PIL import Image
 
 from app.logger import setup_logger
 
-from . import config, limits, store
+from . import config, guard, limits, store
 
 logger = setup_logger(__name__)
 
@@ -308,7 +308,10 @@ async def finish(assist_id: str, op_id: str, state: str, text: str = "", image: 
 
 async def end(assist_id: str, reason: str) -> None:
     pending = [item["id"] for item in await asyncio.to_thread(store.ops, assist_id) if item["state"] in store.OPEN]
+    before = await asyncio.to_thread(store.get, assist_id)
     await asyncio.to_thread(store.end, assist_id, reason)
+    if before is not None and before["state"] == "connected":
+        await asyncio.to_thread(guard.ended, before["session_id"])
     for key in (*pending, assist_id):
         if bell := _waiting.pop(key, None):
             bell.set()

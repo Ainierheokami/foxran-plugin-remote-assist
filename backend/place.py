@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from . import broker, store
+from . import broker, guard, store
 
 
 def _plain(value: Any) -> str:
@@ -23,6 +23,8 @@ def describe(assist: Dict[str, Any]) -> List[str]:
     facts.append("它读不到宿主机和沙盒的文件，反过来也一样。")
     if assist["info"].get("admin") == "否":
         facts.append("对方的程序没有管理员权限，重启服务、改系统设置会失败。真需要时重新发起一次协助，让对方在同意页点「用管理员身份重新打开」。")
+    if guard.of(assist["session_id"]) is not None:
+        facts.append("这个对话连过别人的电脑，正在防护：协助自己的工具、沙盒、看图、搜索、用没用过的 session_id 开浏览器看公开网页，都直接能用；别的工具每次先问超管，没同意就停下来说明，别换法子。")
     if known := broker.known_before(assist):
         facts.append(known)
     return facts

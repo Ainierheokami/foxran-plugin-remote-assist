@@ -40,7 +40,7 @@ def web(plugin, tmp_path, monkeypatch):
     from app.runtime import paths
     from app.server import custom_http_exception_handler
 
-    api, broker, notify, program, store = (sys.modules[f"{NAME}.backend.{name}"] for name in ("api", "broker", "notify", "program", "store"))
+    api, broker, guard, notify, program, store = (sys.modules[f"{NAME}.backend.{name}"] for name in ("api", "broker", "guard", "notify", "program", "store"))
     monkeypatch.setattr(paths, "DATA_DIR", tmp_path)
     monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
     for kept in ("_seen", "_waiting", "_allow", "_turn", "_told", "_polls"):
@@ -48,7 +48,7 @@ def web(plugin, tmp_path, monkeypatch):
     monkeypatch.setattr(broker, "POLL_SECONDS", 0.3)
     monkeypatch.setattr(program, "warm", lambda: None)
     monkeypatch.setattr(program, "_failed", None)
-    for kept in (api._wrong, api._downloads, api._calls, store._alive):
+    for kept in (api._wrong, api._downloads, api._calls, store._alive, guard._marks):
         kept.clear()
     monkeypatch.setattr(notify, "_since", 0.0)
     made, woken = [], []

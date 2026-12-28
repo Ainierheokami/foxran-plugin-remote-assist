@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.logger import setup_logger
 
-from .backend import broker, notify, place, store
+from .backend import broker, guard, notify, place, store
 from .backend.api import CLIENT, DEBUG, DOWNLOAD, router
 from .backend.tools import TOOLS
 
@@ -37,7 +37,10 @@ async def _session_released(session_id: str) -> None:
     from app.conversation.store import get_history_store
 
     assist = await asyncio.to_thread(store.for_session, session_id)
-    if assist is None or await asyncio.to_thread(get_history_store().get_session, session_id) is not None:
+    if await asyncio.to_thread(get_history_store().get_session, session_id) is not None:
+        return
+    await asyncio.to_thread(guard.forget, session_id)
+    if assist is None:
         return
     if assist["state"] != "ended":
         await broker.end(assist["id"], "会话已删除")
@@ -47,6 +50,7 @@ async def _session_released(session_id: str) -> None:
 async def _sweep() -> None:
     while True:
         try:
+            await asyncio.to_thread(guard.sweep)
             await asyncio.to_thread(store.purge)
         except Exception:
             logger.exception("清理到期的远程协助记录失败")
@@ -60,6 +64,7 @@ async def enable() -> None:
     from app.runtime.session_resources import register_release_hook
 
     global _sweeping
+    guard.start()  # 最先：没拦上就不要启用
     if live is not None:
         broker.live_for, broker.end_live = live.live_for, live.end_for
     register_public_webhook(CLIENT, owner=OWNER)
@@ -87,6 +92,7 @@ async def disable() -> None:
         _sweeping.cancel()
         _sweeping = None
     notify.stop()
+    guard.stop()
     if live is not None:
         await live.shutdown()
     await broker.close()

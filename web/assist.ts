@@ -18,7 +18,13 @@ export interface Assist {
 /** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
 export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
 
-export async function listAssists(): Promise<{ assists: Assist[]; devices: AssistDevice[] }> {
+/** 连过别人电脑的对话：她做名单以外的事，每次都先问超管。 */
+export interface AssistGuard { session_id: string; until: number; connected: boolean }
+
+export async function releaseGuard(session: string) {
+  await api.post('/v1/remote-assist/guards/release', { session_id: session })
+}
+export async function listAssists(): Promise<{ assists: Assist[]; devices: AssistDevice[]; guards: AssistGuard[] }> {
   return (await api.get('/v1/remote-assist')).data
 }
 export async function renameDevice(id: string, name: string) {

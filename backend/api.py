@@ -20,7 +20,7 @@ from app.api.endpoints.auth import get_current_user_id, require_auth
 from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
 from app.logger import setup_logger
 
-from . import broker, config, limits, notify, program, store
+from . import broker, config, guard, limits, notify, program, store
 
 logger = setup_logger(__name__)
 
@@ -99,7 +99,7 @@ class AssistCreate(BaseModel):
 
 @router.get("/api/v1/remote-assist")
 def list_assists(_: bool = Depends(require_auth)):
-    return {"assists": [_shown(item) for item in store.list_assists()], "devices": store.list_devices(), "now": time.time()}
+    return {"assists": [_shown(item) for item in store.list_assists()], "devices": store.list_devices(), "guards": guard.listing(), "now": time.time()}
 
 
 @router.post("/api/v1/remote-assist")
@@ -134,6 +134,21 @@ async def delete_assist(assist_id: str, _: bool = Depends(require_auth)):
     await asyncio.to_thread(_found, assist_id)
     await broker.end(assist_id, "记录已删除")
     await asyncio.to_thread(store.delete, assist_id)
+    return {"ok": True}
+
+
+class Release(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=200)
+
+
+@router.post("/api/v1/remote-assist/guards/release")
+def release_guard(body: Release, _: bool = Depends(require_auth)):
+    """解除一个对话的防护。"""
+    try:
+        if not guard.release(body.session_id):
+            raise HTTPException(status_code=404, detail="这个对话没有在防护")
+    except guard.StillConnected:
+        raise HTTPException(status_code=409, detail="对方的电脑还连着，先结束协助") from None
     return {"ok": True}
 
 
@@ -367,6 +382,7 @@ async def client_join(request: Request):
     # notice 是服务器自己写的提醒，不收对方报来的
     info = {key[:30]: value[:200] for key, value in body.info.items() if key != "notice"}
     assist, token = await _try_code(who, body.code, lambda: store.join(body.code, info, body.device))
+    await asyncio.to_thread(guard.joined, assist)  # 要在她看到对方的任何东西之前
     broker.set_allow(assist["id"], body.allow)
     broker.touch(assist["id"])
     logger.info("[远程协助] %s 连上了", assist["id"])

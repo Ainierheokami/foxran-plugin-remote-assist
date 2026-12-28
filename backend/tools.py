@@ -11,7 +11,7 @@ from pydantic import Field
 
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 
-from . import broker, chat, config, store
+from . import broker, chat, config, guard, store
 
 _SAID = {"refused": "对方没有同意这一步。别换个说法再要一次，先问问用户怎么办", "cancelled": "这一步被取消了", "failed": "没做成"}
 
@@ -74,6 +74,7 @@ class RemoteComputerTool(BaseTool):
         if assist is None:
             return ToolResult(self.name, False, error="这个会话没有连着别人的电脑。用 start 发起，或者让用户在网页「远程协助」里新建一次。")
         if action == "history":
+            await asyncio.to_thread(guard.looked_back, str(session_ctx.session_id))
             return ToolResult(self.name, True, await asyncio.to_thread(broker.history_text, assist))
         if action == "end":
             if assist["state"] != "ended":

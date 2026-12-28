@@ -13,7 +13,7 @@
         </div>
       </div>
       <p v-if="error" role="alert" class="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{{ error }}</p>
-      <p v-if="loaded && !assists.length && !devices.length" class="rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">还没有协助。新建一个，把配对码发给对方就能开始</p>
+      <p v-if="loaded && !assists.length && !devices.length && !guards.length" class="rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">还没有协助。新建一个，把配对码发给对方就能开始</p>
 
       <div v-else class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]">
         <div class="space-y-5">
@@ -24,6 +24,21 @@
               <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ item.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ describe(item) }}</span></span>
               <span v-if="item.state === 'connected'" class="shrink-0 text-xs tabular-nums text-muted-foreground">剩余 {{ timeLeft(item.ends_at, now) }}</span>
             </button>
+          </section>
+          <section v-if="guards.length" class="space-y-2">
+            <h2 class="text-sm font-medium text-muted-foreground">正在防护的对话</h2>
+            <p class="text-xs text-muted-foreground">对方可能在文件、窗口标题或画面里写话来指使她。连过别人电脑的对话里，她要动这台服务器、登录过的网页、别的聊天、长期记忆或定时任务，每次都先问你；说的话也不进长期记忆。协助结束 24 小时后自动解除。</p>
+            <div v-for="item in guards" :key="item.session_id" class="space-y-3 rounded-lg border bg-card p-4">
+              <div class="flex flex-wrap items-center gap-3">
+                <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ guardName(item) }}</span><span class="block text-xs text-muted-foreground">{{ item.connected ? '对方还连着，结束协助后才能解除' : `还有 ${timeLeft(item.until, now)} 自动解除` }}</span></span>
+                <button type="button" :class="action" @click="chat(item.session_id)">打开对话</button>
+                <button v-if="!item.connected && releasing !== item.session_id" type="button" :class="action" @click="releasing = item.session_id">解除防护</button>
+              </div>
+              <div v-if="!item.connected && releasing === item.session_id" class="space-y-2 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm">
+                <p>解除后，她在这个对话里又能不问你就在这台服务器上跑编程工具、改设置、翻别的聊天。对方留下的话还在对话记录里，她仍然可能照着做。确认对方可信，或者已经不用这个对话了，再解除。</p>
+                <div class="flex gap-2"><button type="button" class="rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-destructive-foreground hover:bg-destructive/90" :disabled="busy" @click="unguard(item.session_id)">我清楚了，解除</button><button type="button" :class="action" @click="releasing = ''">先不解除</button></div>
+              </div>
+            </div>
           </section>
           <section v-if="devices.length" class="space-y-2">
             <h2 class="text-sm font-medium text-muted-foreground">协助过的电脑</h2>
@@ -101,13 +116,15 @@ import { Download, Monitor, Plus, X } from 'lucide-vue-next'
 import AssistCreate from './AssistCreate.vue'
 import DevicePanel from './DevicePanel.vue'
 import { failureReason, useRouter } from '../host'
-import { allowed, assistImage, assistReport, deleteAssist, endAssist, getAssist, levels, listAssists, opStatus, timeLeft, wanted, type Assist, type AssistDevice, type AssistOp } from '../assist'
+import { allowed, assistImage, assistReport, deleteAssist, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
 
 const router = useRouter()
 const action = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted'
 const labels: Record<string, string> = { os: '系统', user: '当前账号', computer: '电脑名', memory: '内存', admin: '管理员权限', notice: '注意', version: '程序版本' }
 const assists = ref<Assist[]>([])
 const devices = ref<AssistDevice[]>([])
+const guards = ref<AssistGuard[]>([])
+const releasing = ref('')
 const picked = ref('')
 const again = ref<{ device: AssistDevice; last?: Assist }>()
 const detail = ref<Assist | null>(null)
@@ -145,6 +162,7 @@ async function refresh() {
     const list = await listAssists()
     assists.value = list.assists
     devices.value = list.devices
+    guards.value = list.guards
     const id = current.value
     if (id) {
       const found = await getAssist(id)
@@ -187,6 +205,21 @@ async function act(what: 'end' | 'delete') {
     await refresh()
   } catch (err) {
     error.value = failureReason(err, '没成功，稍后再试')
+  } finally {
+    busy.value = false
+  }
+}
+function guardName(item: AssistGuard) {
+  return assists.value.find((one) => one.session_id === item.session_id)?.name || `对话 ${item.session_id}`
+}
+async function unguard(session: string) {
+  busy.value = true
+  try {
+    await releaseGuard(session)
+    releasing.value = ''
+    await refresh()
+  } catch (err) {
+    error.value = failureReason(err, '没解除成，稍后再试')
   } finally {
     busy.value = false
   }
