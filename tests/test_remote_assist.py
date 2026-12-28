@@ -550,6 +550,74 @@ async def test_starting_in_private_or_on_the_web(web, chats, monkeypatch):
     assert not unset.success and "设置 → 远程协助" in unset.error
 
 
+def test_the_private_chat_must_really_be_the_admins(monkeypatch, tmp_path):
+    """群里和私聊是两个账号时：要确认过是同一个人，那个账号自己也得是超管。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.adapters.control.policy import platform_policy
+    from app.conversation import store as history
+    from app.memory.memory_manager import Base, IdentityStore, PersonIdentity, PersonMerge
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    monkeypatch.setattr("app.memory.memory_manager.memory_manager", SimpleNamespace(db_session=db))
+    chats = history.HistoryStore(tmp_path / "history.db", 50)
+    chats.create_session("qqbot:1:c2c:open-1", "open-1")
+    chats.create_session("onebot:1:user:42", "42")
+    monkeypatch.setattr(history, "get_history_store", lambda: chats)
+    admins = {"open-1"}
+    monkeypatch.setattr(platform_policy, "is_admin", lambda _platform, _bot, uid, *_: uid in admins)
+
+    assert chat._private_session_of("onebot", "42") == ("onebot", "42", "onebot:1:user:42")  # 同一个账号就有私聊
+    assert chat._private_session_of("qqbot", "member-1") is None  # 不认识
+    person = IdentityStore(db).resolve("qqbot", "member-1", "老王")
+    db.query(PersonIdentity).filter_by(external_user_id="open-1").delete()
+    IdentityStore(db).resolve("qqbot", "open-1", "老王")
+    assert chat._private_session_of("qqbot", "member-1") is None  # 只是同名
+    db.query(PersonIdentity).filter_by(external_user_id="open-1").update({"person_id": person})
+    db.commit()
+    assert chat._private_session_of("qqbot", "member-1") == ("qqbot", "open-1", "qqbot:1:c2c:open-1")
+    admins.clear()
+    assert chat._private_session_of("qqbot", "member-1") is None  # 那个账号不是超管
+    admins.add("open-1")
+    db.add(PersonMerge(from_person_id="x", into_person_id=person, private_pending='[["qqbot", "open-1"]]'))
+    db.commit()
+    assert chat._private_session_of("qqbot", "member-1") is None  # 自动合并的，本人还没确认
+
+
+@pytest.mark.asyncio
+async def test_the_code_really_goes_out_through_the_platform(web, chats, monkeypatch):
+    """接上宿主真正的发送器：两条都发到私聊，没有发送通道就算没发出去。"""
+    from app.outbound import OutboundMessage
+    from app.outbound.ports import outbound_ports
+    from app.outbound.sender import ConversationSender
+
+    out = []
+
+    class Port:
+        def encode(self, session, segments):
+            return OutboundMessage(text=segments.plain_text(), payload=None)
+
+        async def deliver(self, session, conversation, message, message_id):
+            out.append((conversation.scope, conversation.id, message.text))
+
+    before = outbound_ports.get("onebot")
+    chats.private.core.sender = ConversationSender(chats.private.core)
+    outbound_ports.unregister_package("tests")
+    if before is None:
+        assert not (await do(action="start", computer="甲", session_ctx=chats.group)).success and store.list_assists() == []
+    outbound_ports.register("onebot", Port(), owner="tests")
+    try:
+        assert (await do(action="start", computer="甲", session_ctx=chats.group)).success
+    finally:
+        outbound_ports.unregister_package("tests")
+        if before is not None:
+            outbound_ports.register("onebot", before, owner="app.adapters.onebot_v11")
+    assert [item[:2] for item in out] == [("private", "42")] * 2 and "配对码：" in out[1][2]
+
+
 # ---- 启用、停用 ----
 
 @pytest.mark.asyncio

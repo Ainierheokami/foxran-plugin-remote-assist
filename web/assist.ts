@@ -1,0 +1,77 @@
+import { host } from './host'
+
+const { api } = host
+
+/** 对方给的权限，只由对方在自己电脑上定。 */
+export type Level = 'always' | 'ask' | 'never'
+export const allowed: [string, string][] = [['folder', '看文件夹和文件'], ['screenshot', '看屏幕'], ['run', '运行命令'], ['write_file', '改文件'], ['control', '操作键盘鼠标']]
+export const levels: Record<Level, string> = { always: '不用再问', ask: '每次问对方', never: '没给' }
+export type OpState = 'queued' | 'sent' | 'done' | 'failed' | 'refused' | 'cancelled'
+export interface AssistOp { id: string; kind: string; title: string; reason: string; impact: string; args: Record<string, any>; state: OpState; created_at: number; done_at: number | null; text: string; image: string }
+export interface Assist {
+  id: string; name: string; operator: string; minutes: number; session_id: string; device_id: string; allow: Record<string, Level> | null
+  state: 'waiting' | 'connected' | 'ended'; online: boolean; info: Record<string, string>
+  created_at: number; code_expires: number; connected_at: number | null; ends_at: number | null; ended_at: number | null; end_reason: string
+  ops?: AssistOp[]
+}
+
+/** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
+export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
+
+export async function listAssists(): Promise<{ assists: Assist[]; devices: AssistDevice[] }> {
+  return (await api.get('/v1/remote-assist')).data
+}
+export async function renameDevice(id: string, name: string) {
+  await api.patch(`/v1/remote-assist/devices/${id}`, { name })
+}
+export async function deleteDevice(id: string) {
+  await api.delete(`/v1/remote-assist/devices/${id}`)
+}
+export async function createAssist(body: { name: string; operator: string; minutes: number; device_id: string; origin: string }): Promise<Assist & { code: string; invite: string }> {
+  return (await api.post('/v1/remote-assist', body)).data
+}
+export async function getAssist(id: string): Promise<Assist> {
+  return (await api.get(`/v1/remote-assist/${id}`)).data
+}
+export async function endAssist(id: string): Promise<Assist> {
+  return (await api.post(`/v1/remote-assist/${id}/end`)).data
+}
+export async function deleteAssist(id: string) {
+  await api.delete(`/v1/remote-assist/${id}`)
+}
+export async function assistImage(id: string, op: string): Promise<Blob> {
+  return (await api.get(`/v1/remote-assist/${id}/images/${op}`, { responseType: 'blob' })).data
+}
+
+export function timeLeft(until: number | null, now: number) {
+  const seconds = Math.max(0, Math.floor((until || 0) - now))
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const hours = Math.floor(seconds / 3600)
+  return `${hours ? `${hours}:` : ''}${hours ? pad(Math.floor(seconds / 60) % 60) : Math.floor(seconds / 60)}:${pad(seconds % 60)}`
+}
+
+export function opStatus(op: AssistOp) {
+  const simple = op.kind === 'query'
+  return { queued: '等对方的电脑来取', sent: simple ? '正在查' : '等对方同意或正在做', done: '做完了', failed: '没做成', refused: '对方没有同意', cancelled: '已取消' }[op.state]
+}
+
+/** 请对方放开权限时，要的是哪几项。 */
+export function wanted(op: AssistOp) {
+  return op.kind === 'request' ? allowed.filter(([kind]) => op.args.want?.includes(kind)).map(([, label]) => label).join('、') : ''
+}
+
+/** 导出给对方看的记录：做了什么、什么时候、命令和结果都在。 */
+export function assistReport(assist: Assist) {
+  const at = (time: number | null) => (time ? new Date(time * 1000).toLocaleString('zh-CN', { hour12: false }) : '—')
+  const lines = [`远程协助记录：${assist.name}`, `协助人：${assist.operator}`, `连接：${at(assist.connected_at)}`, `结束：${at(assist.ended_at)} ${assist.end_reason}`, '']
+  for (const op of assist.ops || []) {
+    lines.push(`[${at(op.created_at)}] ${op.title} —— ${opStatus(op)}`)
+    if (op.reason) lines.push(`  原因：${op.reason}`)
+    if (op.impact) lines.push(`  影响：${op.impact}`)
+    const detail = op.args.command || op.args.path || wanted(op)
+    if (detail) lines.push(`  内容：${detail}`)
+    if (op.text && op.kind !== 'request') lines.push(...op.text.split('\n').map((line) => `    ${line}`))
+    lines.push('')
+  }
+  return lines.join('\n')
+}
