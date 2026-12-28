@@ -1,0 +1,282 @@
+"""一次协助和里面每一步操作的记录。重启不丢：客户端拿着原来的令牌接着问就行。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from app.runtime import paths
+
+CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 0 O 1 I L
+CODE_LENGTH = 8
+CODE_SECONDS = 10 * 60
+KEEP_SECONDS = 30 * 86400
+OPEN = ("queued", "sent")
+_lock = threading.Lock()
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS assists (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, operator TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', minutes INTEGER NOT NULL, session_id TEXT NOT NULL,
+  state TEXT NOT NULL, created_at REAL NOT NULL, code_hash TEXT, code_expires REAL NOT NULL, token_hash TEXT, info TEXT NOT NULL DEFAULT '{}',
+  connected_at REAL, ends_at REAL, ended_at REAL, end_reason TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS ops (
+  id TEXT PRIMARY KEY, assist_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, reason TEXT NOT NULL, impact TEXT NOT NULL,
+  args TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, done_at REAL, text TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, info TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL, last_seen REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS ops_assist ON ops(assist_id, created_at);
+CREATE INDEX IF NOT EXISTS assists_session ON assists(session_id);
+"""
+# 后来加的列：哪台电脑
+_ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''"}
+# 不往外给的列：两个哈希，和第 1 版留在库里的权限（现在只由对方的程序决定）
+_HIDDEN = ("code_hash", "token_hash", "scope", "auto")
+
+
+def folder(assist_id: str) -> Path:
+    return paths.DATA_DIR / "remote_assist" / assist_id
+
+
+def _connect() -> sqlite3.Connection:
+    path = paths.DATA_DIR / "remote_assist.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(_SCHEMA)
+    have = {row["name"] for row in db.execute("PRAGMA table_info(assists)")}
+    for column, kind in _ADDED.items():
+        if column not in have:
+            db.execute(f"ALTER TABLE assists ADD COLUMN {column} {kind}")
+    return db
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def clean_code(code: str) -> str:
+    return "".join(char for char in code.upper() if char in CODE_LETTERS)
+
+
+def _assist(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    item = {key: row[key] for key in row.keys() if key not in _HIDDEN}
+    return {**item, "info": json.loads(item["info"])}
+
+
+def _op(row: sqlite3.Row) -> Dict[str, Any]:
+    return {**dict(row), "args": json.loads(row["args"])}
+
+
+def _expire(db: sqlite3.Connection) -> None:
+    now = time.time()
+    for assist_id, reason in [
+        *((row[0], "到时间了") for row in db.execute("SELECT id FROM assists WHERE state='connected' AND ends_at<=?", (now,))),
+        *((row[0], "配对码过期，没有人连接") for row in db.execute("SELECT id FROM assists WHERE state='waiting' AND code_expires<=?", (now,))),
+    ]:
+        _end(db, assist_id, reason)
+
+
+def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
+    now = time.time()
+    db.execute("UPDATE assists SET state='ended', ended_at=?, end_reason=?, code_hash=NULL, token_hash=NULL WHERE id=? AND state!='ended'", (now, reason, assist_id))
+    db.execute("UPDATE ops SET state='cancelled', done_at=?, text='协助已经结束' WHERE assist_id=? AND state IN ('queued','sent')", (now, assist_id))
+
+
+def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "") -> tuple[Dict[str, Any], str]:
+    """返回这次协助和配对码；配对码只在这里出现一次，库里只有哈希。"""
+    code, now, assist_id = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH)), time.time(), uuid.uuid4().hex[:12]
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?)",
+                   (assist_id, name, operator, minutes, session_id, now, _hash(code), now + CODE_SECONDS, device_id))
+    found = get(assist_id)
+    assert found is not None
+    return found, code
+
+
+def _one(where: str, *values: Any) -> Optional[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        return _assist(db.execute(f"SELECT * FROM assists WHERE {where}", values).fetchone())
+
+
+def get(assist_id: str) -> Optional[Dict[str, Any]]:
+    return _one("id=?", assist_id)
+
+
+def for_session(session_id: str) -> Optional[Dict[str, Any]]:
+    return _one("session_id=? ORDER BY created_at DESC LIMIT 1", session_id) if session_id else None
+
+
+def by_code(code: str) -> Optional[Dict[str, Any]]:
+    return _one("state='waiting' AND code_hash=?", _hash(clean_code(code)))
+
+
+def by_token(token: str) -> Optional[Dict[str, Any]]:
+    return _one("state='connected' AND token_hash=?", _hash(token)) if token else None
+
+
+def list_assists() -> List[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        rows = db.execute("SELECT * FROM assists ORDER BY created_at DESC LIMIT 200").fetchall()
+    return [item for row in rows if (item := _assist(row))]
+
+
+def join(code: str, info: Dict[str, Any], device_key: str = "") -> Optional[tuple[Dict[str, Any], str]]:
+    """客户点了同意。配对码用一次就作废，换成只属于这次协助的令牌。"""
+    token, now = secrets.token_urlsafe(32), time.time()
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        row = db.execute("UPDATE assists SET state='connected', code_hash=NULL, token_hash=?, info=?, connected_at=?, ends_at=?+minutes*60 "
+                         "WHERE state='waiting' AND code_hash=? RETURNING *",
+                         (_hash(token), json.dumps(info, ensure_ascii=False), now, now, _hash(clean_code(code)))).fetchone()
+        if row is not None:
+            row = _recognise(db, row, info, device_key, now)
+    found = _assist(row)
+    return (found, token) if found else None
+
+
+def _recognise(db: sqlite3.Connection, row: sqlite3.Row, info: Dict[str, Any], key: str, now: float) -> sqlite3.Row:
+    """按客户端带来的编号认电脑；没见过的记成新的一台。以真正连上来的为准，不管新建时选的是哪台。"""
+    device_id = ""
+    if key:
+        known = db.execute("SELECT id FROM devices WHERE key_hash=?", (_hash(key),)).fetchone()
+        device_id = known["id"] if known else uuid.uuid4().hex[:12]
+        db.execute("INSERT INTO devices(id,key_hash,name,info,created_at,last_seen) VALUES (?,?,?,?,?,?) "
+                   "ON CONFLICT(id) DO UPDATE SET info=excluded.info, last_seen=excluded.last_seen",
+                   (device_id, _hash(key), row["name"], json.dumps(info, ensure_ascii=False), now, now))
+    if row["device_id"] and row["device_id"] != device_id:
+        info = {**info, "notice": "和新建时选的不是同一台电脑"}
+    return db.execute("UPDATE assists SET device_id=?, info=? WHERE id=? RETURNING *", (device_id, json.dumps(info, ensure_ascii=False), row["id"])).fetchone()
+
+
+def list_devices() -> List[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db:
+        rows = db.execute("SELECT id,name,info,created_at,last_seen,(SELECT COUNT(*) FROM assists WHERE device_id=devices.id AND connected_at IS NOT NULL) AS assists "
+                          "FROM devices ORDER BY last_seen DESC").fetchall()
+    return [{**dict(row), "info": json.loads(row["info"])} for row in rows]
+
+
+def rename_device(device_id: str, name: str) -> bool:
+    with _lock, closing(_connect()) as db, db:
+        return bool(db.execute("UPDATE devices SET name=? WHERE id=?", (name, device_id)).rowcount)
+
+
+def device_assists(device_id: str) -> List[str]:
+    with _lock, closing(_connect()) as db:
+        return [row[0] for row in db.execute("SELECT id FROM assists WHERE device_id=?", (device_id,))] if device_id else []
+
+
+def forget_device(device_id: str) -> None:
+    with _lock, closing(_connect()) as db, db:
+        db.execute("DELETE FROM devices WHERE id=?", (device_id,))
+
+
+def earlier(assist: Dict[str, Any], limit: int = 3) -> List[Dict[str, Any]]:
+    """同一台电脑以前的几次协助，新的在前，带着每一步。"""
+    if not assist["device_id"]:
+        return []
+    with _lock, closing(_connect()) as db:
+        rows = db.execute("SELECT * FROM assists WHERE device_id=? AND id!=? AND connected_at IS NOT NULL ORDER BY connected_at DESC LIMIT ?",
+                          (assist["device_id"], assist["id"], limit)).fetchall()
+    return [{**item, "ops": ops(item["id"])} for row in rows if (item := _assist(row))]
+
+
+def leave_session(session_id: str) -> None:
+    """聊天删了，操作记录照样留到期满，只是没有对话可打开了。"""
+    with _lock, closing(_connect()) as db, db:
+        db.execute("UPDATE assists SET session_id='' WHERE session_id=?", (session_id,))
+
+
+def purge() -> int:
+    """删掉结束满 30 天的记录和截图；从没连上过的只留一天。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        old = [row[0] for row in db.execute("SELECT id FROM assists WHERE state='ended' AND ended_at<CASE WHEN connected_at IS NULL THEN ? ELSE ? END",
+                                               (time.time() - 86400, time.time() - KEEP_SECONDS))]
+    for item in old:
+        delete(item)
+    return len(old)
+
+
+def end(assist_id: str, reason: str) -> None:
+    with _lock, closing(_connect()) as db, db:
+        _end(db, assist_id, reason)
+
+
+def delete(assist_id: str) -> None:
+    with _lock, closing(_connect()) as db, db:
+        db.execute("DELETE FROM ops WHERE assist_id=?", (assist_id,))
+        db.execute("DELETE FROM assists WHERE id=?", (assist_id,))
+    shutil.rmtree(folder(assist_id), ignore_errors=True)
+
+
+def add_op(assist_id: str, kind: str, args: Dict[str, Any], title: str, reason: str, impact: str) -> str:
+    op_id = uuid.uuid4().hex[:12]
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        added = db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at) "
+                           "SELECT ?,id,?,?,?,?,?,'queued',? FROM assists WHERE id=? AND state='connected'",
+                           (op_id, kind, title, reason, impact, json.dumps(args, ensure_ascii=False), time.time(), assist_id)).rowcount
+    if not added:
+        raise ValueError("协助已经结束，或者对方还没连上")
+    return op_id
+
+
+def record(assist_id: str, kind: str, title: str, args: Dict[str, Any], state: str, text: str = "") -> str:
+    """直接记一件已经有结果的（实时操控里做的），不经过排队，不会被 poll 当成要做的事取走。"""
+    if state not in ("done", "failed", "refused"):
+        raise ValueError("state 只能是 done、failed、refused")
+    op_id, now = uuid.uuid4().hex[:12], time.time()
+    with _lock, closing(_connect()) as db, db:
+        db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at,done_at,text) SELECT ?,id,?,?,'','',?,?,?,?,? FROM assists WHERE id=?",
+                   (op_id, kind, title[:80], json.dumps(args, ensure_ascii=False), state, now, now, text, assist_id))
+    return op_id
+
+
+def cancel_open(reason: str) -> None:
+    """插件要停了：还没结果的都算取消，免得重新启用后又被取走去做。"""
+    with _lock, closing(_connect()) as db, db:
+        db.execute("UPDATE ops SET state='cancelled', done_at=?, text=? WHERE state IN ('queued','sent')", (time.time(), reason))
+
+
+def ops(assist_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db:
+        rows = db.execute("SELECT * FROM ops WHERE assist_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", (assist_id, limit)).fetchall()
+    return [_op(row) for row in reversed(rows)]
+
+
+def op(op_id: str) -> Optional[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db:
+        row = db.execute("SELECT * FROM ops WHERE id=?", (op_id,)).fetchone()
+    return _op(row) if row else None
+
+
+def next_op(assist_id: str, have: List[str]) -> Optional[Dict[str, Any]]:
+    """下一件要做的。发过但对方没收到（回应丢在路上）的会再发一次，对方按编号去重。"""
+    with _lock, closing(_connect()) as db, db:
+        rows = db.execute("SELECT * FROM ops WHERE assist_id=? AND state IN ('queued','sent') ORDER BY created_at, rowid", (assist_id,)).fetchall()
+        row = next((item for item in rows if item["id"] not in have), None)
+        if row is None:
+            return None
+        db.execute("UPDATE ops SET state='sent' WHERE id=?", (row["id"],))
+    return _op(row)
+
+
+def finish_op(op_id: str, assist_id: str, state: str, text: str = "", image: str = "") -> bool:
+    """只有还没结束的那一件能写结果，重复送来的不算。"""
+    with _lock, closing(_connect()) as db, db:
+        return bool(db.execute("UPDATE ops SET state=?, done_at=?, text=?, image=? WHERE id=? AND assist_id=? AND state IN ('queued','sent')",
+                               (state, time.time(), text, image, op_id, assist_id)).rowcount)

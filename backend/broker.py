@@ -1,0 +1,321 @@
+"""把要做的事交给客户电脑、等结果回来。对方用 HTTP 长轮询取，所以它在内网也行。
+
+权限只由对方在客户端定：每次 poll 都带着最新的 allow，这里记下来给人和模型看，也省得把注定被拒的事交过去。
+真正的关卡在客户端，它每次执行前自己判断。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from app.logger import setup_logger
+
+from . import store
+
+logger = setup_logger(__name__)
+
+POLL_SECONDS = 25.0
+OFFLINE_SECONDS = 70.0
+MAX_TEXT = 200_000
+MAX_IMAGE = 6_000_000
+CONSENT_SECONDS = 60
+MAX_RUN_SECONDS = 600
+LIVE_AGAIN_SECONDS = 2.0
+
+# 只看不改的查询，由客户端内置，不接受任意命令
+QUERIES = {
+    "system": "查看系统信息", "disks": "查看磁盘空间", "processes": "查看正在运行的程序", "services": "查看系统服务",
+    "network": "查看网络设置", "printers": "查看打印机和打印任务", "events": "查看最近的系统错误", "software": "查看装了哪些软件",
+}
+# 对方能给的几项权限
+ALLOW = {"folder": "看文件夹和文件", "screenshot": "看屏幕", "run": "运行命令", "write_file": "改文件", "control": "操作键盘鼠标"}
+LEVELS = {"always": "不用再问", "ask": "每次问对方", "never": "没给"}
+# 种类 -> (参数, 要哪项权限；None 是不用权限)
+KINDS: Dict[str, tuple[Dict[str, type], Optional[str]]] = {
+    "query": ({"name": str}, None),
+    "list_dir": ({"path": str}, "folder"),
+    "read_file": ({"path": str}, "folder"),
+    "screenshot": ({}, "screenshot"),  # 参数是一个画面选择，见 check_view
+    "windows": ({}, "screenshot"),
+    "run": ({"command": str, "timeout": int}, "run"),
+    "write_file": ({"path": str, "content": str}, "write_file"),
+    "request": ({"want": list}, None),
+}
+# 算改动对方电脑的。control 是实时操控，由 live 直接记进 store，不从这里交过去
+CHANGES = ("run", "write_file", "control")
+_TITLES = {"list_dir": "查看文件夹", "read_file": "读取文件", "screenshot": "截取屏幕", "windows": "看开着哪些窗口",
+           "run": "运行命令", "write_file": "修改文件", "request": "请你放开几项权限"}
+
+# 实时操控：在等客户端来连时返回 {"id": ...}，没有或已经连上返回 None。由 backend/live.py 提供，没装时一直是 None
+live_for: Callable[[str], Optional[Dict[str, Any]]] = lambda assist_id: None
+# 协助结束时叫实时操控一起停：(assist_id, reason)
+end_live: Callable[[str, str], None] = lambda assist_id, reason: None
+
+_seen: Dict[str, float] = {}
+_allow: Dict[str, Dict[str, str]] = {}
+_waiting: Dict[str, asyncio.Event] = {}
+_turn: Dict[str, asyncio.Lock] = {}
+_told: Dict[str, tuple[Any, float]] = {}
+
+
+def _bell(key: str) -> asyncio.Event:
+    return _waiting.setdefault(key, asyncio.Event())
+
+
+def wake(assist_id: str) -> None:
+    """叫醒正挂着的 poll，让它马上再看一眼有没有事、要不要开实时操控。"""
+    _bell(assist_id).set()
+
+
+def online(assist: Dict[str, Any]) -> bool:
+    return assist["state"] == "connected" and time.time() - _seen.get(assist["id"], 0.0) < OFFLINE_SECONDS
+
+
+def touch(assist_id: str) -> None:
+    _seen[assist_id] = time.time()
+
+
+def set_allow(assist_id: str, given: Dict[str, Any]) -> None:
+    """记下对方现在给的权限。没写的、看不懂的都当没给。"""
+    _allow[assist_id] = {kind: given[kind] if isinstance(given.get(kind), str) and given[kind] in LEVELS else "never" for kind in ALLOW}
+
+
+def allow(assist_id: str) -> Dict[str, str]:
+    return dict(_allow.get(assist_id) or dict.fromkeys(ALLOW, "never"))
+
+
+def allowed_text(given: Dict[str, str]) -> str:
+    """给人和模型看的一句话。"""
+    return "；".join(f"{LEVELS[level]}：{'、'.join(names)}" for level in LEVELS if (names := [ALLOW[kind] for kind in ALLOW if given.get(kind) == level]))
+
+
+# ---- 画面选择 ----
+
+_VIEW: Dict[str, tuple[Dict[str, Any], tuple[str, ...]]] = {  # 种类 -> (能带的, 必须带的)
+    "screen": ({"screen": str}, ()), "region": ({"rect": 4}, ("rect",)), "window": ({"window": str}, ("window",)),
+    "target": ({"rect": 4, "margin": (0, 2000)}, ("rect",)), "cursor": ({"size": 2}, ()),
+}
+_VIEW_ALWAYS = {"fps": (1, 30), "max": (320, 2560), "quality": (30, 90)}
+
+
+def _whole(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def check_view(view: Any) -> None:
+    """画面选择写得对不对。空的就是整个主屏。"""
+    if view == {}:
+        return
+    mode = view.get("mode") if isinstance(view, dict) else None
+    if mode not in _VIEW:
+        raise ValueError(f"画面选择的 mode 只能是 {'、'.join(_VIEW)}")
+    can, must = _VIEW[mode]
+    can = {**can, **_VIEW_ALWAYS}
+    if extra := sorted(set(view) - set(can) - {"mode"}):
+        raise ValueError(f"画面选择 {mode} 里没有 {'、'.join(extra)}")
+    if missing := [key for key in must if key not in view]:
+        raise ValueError(f"画面选择 {mode} 要写 {'、'.join(missing)}")
+    for key, value in view.items():
+        rule = can.get(key)
+        if rule is str and not (isinstance(value, str) and value.strip()):
+            raise ValueError(f"{key} 要填 windows 查到的 id")
+        if isinstance(rule, tuple) and not (_whole(value) and rule[0] <= value <= rule[1]):
+            raise ValueError(f"{key} 是 {rule[0]} 到 {rule[1]} 的整数")
+        if isinstance(rule, int) and not (isinstance(value, list) and len(value) == rule and all(map(_whole, value)) and min(value[-2:]) > 0):
+            raise ValueError(f"{key} 要写成 {'[x, y, 宽, 高]' if rule == 4 else '[宽, 高]'}，都是整数，宽高大于 0")
+
+
+def check(assist: Dict[str, Any], kind: str, args: Dict[str, Any], reason: str) -> None:
+    if kind not in KINDS:
+        raise ValueError(f"没有 {kind} 这种操作")
+    wanted, permission = KINDS[kind]
+    if kind == "screenshot":
+        check_view(args)
+    elif set(args) != set(wanted) or any(not isinstance(args[key], kind_) or isinstance(args[key], bool) for key, kind_ in wanted.items()):
+        raise ValueError(f"{kind} 的参数要正好是 {'、'.join(wanted) or '（没有）'}")
+    if kind == "query" and args["name"] not in QUERIES:
+        raise ValueError(f"能查的有：{'、'.join(QUERIES)}")
+    if any(not args[key].strip() for key in ("path", "command") if key in args):
+        raise ValueError("路径和命令不能是空的")
+    if kind == "run" and not 1 <= args["timeout"] <= MAX_RUN_SECONDS:
+        raise ValueError(f"timeout 是 1 到 {MAX_RUN_SECONDS} 秒")
+    if kind == "request" and (not args["want"] or any(not isinstance(item, str) or item not in ALLOW for item in args["want"])):
+        raise ValueError(f"want 从这几项里选：{'、'.join(ALLOW)}")
+    if kind in (*CHANGES, "request") and not reason.strip():
+        raise ValueError("要写 reason：对方会看着它决定同不同意")
+    if permission and online(assist) and allow(assist["id"])[permission] == "never":
+        raise ValueError(f"对方没有给「{ALLOW[permission]}」这项权限，只有对方自己能放开。真需要的话，用 request 去请（want 写 {permission}，reason 写清为什么），对方同意了再做")
+
+
+async def ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], *, title: str = "", reason: str = "", impact: str = "") -> Dict[str, Any]:
+    """交给对方做，等到有结果。对方拒绝、超时没理都算有结果。
+
+    一台电脑一次只交一件：对方那边本来就逐件弹窗，都交过去的话，排在后面的还没轮到就先超时了。"""
+    check(assist, kind, args, reason)
+    async with _turn.setdefault(assist["id"], asyncio.Lock()):
+        current = await asyncio.to_thread(store.get, assist["id"])
+        if current is None or current["state"] != "connected":
+            raise ValueError("协助已经结束，或者对方还没连上")
+        if not online(current):
+            raise ValueError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
+        check(current, kind, args, reason)  # 排队的时候对方可能改了权限
+        return await _ask(current, kind, args, title, reason, impact)
+
+
+async def _ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], title: str, reason: str, impact: str) -> Dict[str, Any]:
+    title = title.strip() or QUERIES.get(str(args.get("name")), "") or _TITLES.get(kind, kind)
+    op_id = await asyncio.to_thread(store.add_op, assist["id"], kind, args, title[:80], reason.strip()[:300], impact.strip()[:300])
+    bell = _bell(op_id)
+    wake(assist["id"])
+    logger.info("[远程协助] %s：%s（%s）", assist["id"], title[:80], kind)
+    permission = KINDS[kind][1]
+    asks = kind == "request" or (permission is not None and allow(assist["id"])[permission] != "always")
+    limit = (CONSENT_SECONDS if asks else 0) + (args["timeout"] if kind == "run" else 60) + 30
+    try:
+        await asyncio.wait_for(bell.wait(), limit)
+    except asyncio.TimeoutError:
+        await asyncio.to_thread(store.finish_op, op_id, assist["id"], "failed", "对方的电脑没有回应。命令可能已经跑了，先看看结果再决定要不要重来")
+    except asyncio.CancelledError:
+        await asyncio.shield(asyncio.to_thread(store.finish_op, op_id, assist["id"], "cancelled", "被叫停"))
+        raise
+    finally:
+        _waiting.pop(op_id, None)
+    done = await asyncio.to_thread(store.op, op_id)
+    if done is None:
+        raise ValueError("协助记录已经删除")
+    return done
+
+
+def _live_due(assist_id: str) -> tuple[Optional[Dict[str, Any]], float]:
+    """要不要叫对方来连实时操控，和不用马上说时过多久再看。
+
+    刚说过的同一个先不重复：对方正在连，马上又来问的话会空转。"""
+    live = live_for(assist_id)
+    if live is None:
+        _told.pop(assist_id, None)
+        return None, POLL_SECONDS
+    told, at = _told.get(assist_id, (None, 0.0))
+    left = at + LIVE_AGAIN_SECONDS - time.monotonic()
+    if told == live.get("id") and left > 0:
+        return None, left
+    return live, 0.0
+
+
+async def poll(assist_id: str, have: List[str], seconds: Optional[float] = None) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """客户端来问有没有事做，返回（要做的事, 要开的实时操控）；都没有就挂着等一会儿。"""
+    until = time.monotonic() + (POLL_SECONDS if seconds is None else seconds)
+    bell = _bell(assist_id)
+    while True:
+        touch(assist_id)
+        bell.clear()  # 先清再查：查完之后新来的不会漏
+        found = await asyncio.to_thread(store.next_op, assist_id, have)
+        live, again = _live_due(assist_id)
+        left = until - time.monotonic()
+        if found is not None or live is not None or left <= 0:
+            if live is not None:
+                _told[assist_id] = (live.get("id"), time.monotonic())
+            return found, live
+        current = await asyncio.to_thread(store.get, assist_id)
+        if current is None or current["state"] != "connected":
+            return None, None
+        try:
+            await asyncio.wait_for(bell.wait(), min(left, again))
+        except asyncio.TimeoutError:
+            pass
+        if _waiting.get(assist_id) is not bell:  # 结束了，或者插件停了
+            return None, None
+
+
+def _save_image(assist_id: str, op_id: str, data: str) -> str:
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except binascii.Error as exc:
+        raise ValueError("图片内容不对") from exc
+    suffix = ".png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg" if raw.startswith(b"\xff\xd8\xff") else ""
+    if not suffix or len(raw) > MAX_IMAGE:
+        raise ValueError("只收 6MB 以内的 PNG 或 JPEG")
+    target = store.folder(assist_id)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / f"{op_id}{suffix}").write_bytes(raw)
+    return f"{op_id}{suffix}"
+
+
+async def finish(assist_id: str, op_id: str, state: str, text: str = "", image: str = "") -> bool:
+    if state not in ("done", "failed", "refused"):
+        raise ValueError("state 不对")
+    found = await asyncio.to_thread(store.op, op_id)
+    if found is None or found["assist_id"] != assist_id or found["state"] not in store.OPEN:
+        return False
+    if image and found["kind"] != "screenshot":
+        raise ValueError("这件事不该有图片")
+    if found["kind"] == "request" and state == "done":
+        try:
+            given = json.loads(text)
+        except ValueError:
+            given = None
+        if not isinstance(given, dict):
+            raise ValueError("text 要是新的权限，写成 JSON")
+        set_allow(assist_id, given)  # 不等下一次 poll，马上就能接着做
+        text = json.dumps(allow(assist_id))
+    name = await asyncio.to_thread(_save_image, assist_id, op_id, image) if image else ""
+    if len(text) > MAX_TEXT:
+        text = f"{text[:MAX_TEXT]}\n（太长，后面的没有传回来）"
+    saved = await asyncio.to_thread(store.finish_op, op_id, assist_id, state, text, name)
+    if bell := _waiting.get(op_id):
+        bell.set()
+    return saved
+
+
+async def end(assist_id: str, reason: str) -> None:
+    pending = [item["id"] for item in await asyncio.to_thread(store.ops, assist_id) if item["state"] in store.OPEN]
+    await asyncio.to_thread(store.end, assist_id, reason)
+    for key in (*pending, assist_id):
+        if bell := _waiting.pop(key, None):
+            bell.set()
+    for kept in (_seen, _allow, _turn, _told):
+        kept.pop(assist_id, None)
+    try:
+        end_live(assist_id, reason)
+    except Exception:
+        logger.exception("[远程协助] %s 的实时操控没有停干净", assist_id)
+    logger.info("[远程协助] %s 结束：%s", assist_id, reason)
+
+
+async def close() -> None:
+    """插件停用或更新：正等着的都放掉。协助本身留着，重新启用后对方的程序拿着原来的令牌接着用。"""
+    await asyncio.to_thread(store.cancel_open, "远程协助插件停用或更新了，这一步没有做完")
+    for key in list(_waiting):
+        _waiting.pop(key).set()
+
+
+def known_before(assist: Dict[str, Any]) -> str:
+    """这台电脑以前协助过的话，一两句说清做过什么。"""
+    past = store.earlier(assist)
+    if not past:
+        return ""
+    lines = []
+    for item in past:
+        day = time.strftime("%m-%d", time.localtime(item["connected_at"]))
+        changed = [f"{op['title']}（{'做完了' if op['state'] == 'done' else '没做成'}）" for op in item["ops"] if op["kind"] in CHANGES and op["state"] in ("done", "failed")]
+        looked = list(dict.fromkeys(op["title"] for op in item["ops"] if op["kind"] not in (*CHANGES, "request") and op["state"] == "done"))
+        lines.append(f"{day} " + "；".join(part for part in (f"动过：{'、'.join(changed[-6:])}" if changed else "没有改动", f"看过：{'、'.join(looked[:6])}" if looked else "") if part))
+    return "以前也协助过这台电脑。" + "。".join(lines) + "。细节用 remote_computer 的 history 看；情况可能已经变了，要用的再查一遍。"
+
+
+def history_text(assist: Dict[str, Any], limit: int = 16_000) -> str:
+    """以前几次的每一步：做了什么、命令、结果开头。"""
+    parts: List[str] = []
+    for item in store.earlier(assist):
+        parts.append(f"== {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['connected_at']))}（{item['end_reason'] or '进行中'}）")
+        for op in item["ops"]:
+            what = op["args"].get("command") or op["args"].get("path") or ""
+            what = what if isinstance(what, str) else ""
+            state = {"done": "做完了", "failed": "没做成", "refused": "对方没同意"}.get(op["state"], "没做")
+            parts.append(f"- {op['title']}：{state}" + (f"\n  {what[:500]}" if what else "") + (f"\n  结果：{op['text'][:600]}" if op["text"] else ""))
+    text = "\n".join(parts)
+    return text[:limit] + ("\n（后面的省略了）" if len(text) > limit else "") if text else "没有以前的记录。"
