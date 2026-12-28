@@ -85,6 +85,19 @@ async def _hand_over(session: Any, name: str, text: str) -> None:
         raise RuntimeError("没有可用的发送通道")
 
 
+def _starter(session_ctx: Any) -> dict:
+    """谁在哪发起的。对方连上时在这个会话里叫醒她，用的是他的身份，所以记放行的那个超管，不记当前说话人。"""
+    from app.projects.access import superadmin_id
+    from app.tasks.core.wake import conversation_params
+
+    notes = getattr(session_ctx, "session_notes", None) or {}
+    speaker = str(notes.get("current_user_id") or "")
+    user_id = speaker if str(session_ctx.platform) == "webui" else superadmin_id(session_ctx) or ""
+    names = [str(notes.get("current_user_name") or "")] if user_id == speaker else [
+        str(getattr(item, "user_name", "") or "") for item in reversed(session_ctx.history) if str(getattr(item, "user_id", "")) == user_id]
+    return {"user_id": user_id, "user_name": next(filter(None, names), user_id), **conversation_params(session_ctx)}
+
+
 async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str:
     from app.conversation.replay_id import is_replay_session
     from app.runtime import private_sessions
@@ -106,13 +119,14 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
     target = await _private_chat(session_ctx)
     if before is not None and before["state"] == "waiting":
         await broker.end(before["id"], "重新发起了一次")
-    assist, code = await asyncio.to_thread(store.create, name.strip()[:40], operator, minutes or settings.minutes, session_id)
+    assist, code = await asyncio.to_thread(store.create, name.strip()[:40], operator, minutes or settings.minutes, session_id,
+                                             starter=_starter(session_ctx))
     program.warm()
     text = invite(site, code)
     logger.info("[远程协助] %s 在聊天里发起", assist["id"])
     notice = "" if private_sessions.is_private(session_id) else _NOT_PRIVATE
     if target is None:
-        return f"建好了。把下面这段原样给用户，让他整段转给电脑主人：\n\n{text}\n\n对方连上后就在这里接着做。{notice}"
+        return f"建好了。把下面这段原样给用户，让他整段转给电脑主人：\n\n{text}\n\n对方连上时会在这里叫醒你，不用守着等。{notice}"
     try:
         await _hand_over(target, assist["name"], text)
     except Exception as exc:
@@ -121,4 +135,4 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
         logger.warning("[远程协助] %s 的说明没有发出去：%s", assist["id"], type(exc).__name__)
         raise CannotStart("私聊没有发出去，这次没有建。让他先私聊你说一句话再重新发起，配对码别发在群里。") from exc
     where = "已经发在这个私聊里" if target is session_ctx else "已经私聊发给发起人，群里不要提配对码"
-    return f"建好了。下载链接和配对码{where}，由他整段转给电脑主人，{store.CODE_SECONDS // 60} 分钟内有效。对方连上后就在这里接着做，没收到的话让他先私聊你一句再重新发起。{notice}"
+    return f"建好了。下载链接和配对码{where}，由他整段转给电脑主人，{store.CODE_SECONDS // 60} 分钟内有效。对方连上时会在这里叫醒你，不用守着等；没收到的话让他先私聊你一句再重新发起。{notice}"

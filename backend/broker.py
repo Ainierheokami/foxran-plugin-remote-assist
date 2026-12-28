@@ -80,6 +80,11 @@ def touch(assist_id: str) -> None:
     _seen[assist_id] = time.time()
 
 
+def seen_at(assist_id: str) -> float:
+    """对方上次来问是什么时候。只在内存里，重启后还没来过的是 0。"""
+    return _seen.get(assist_id, 0.0)
+
+
 def set_allow(assist_id: str, given: Dict[str, Any]) -> None:
     """记下对方现在给的权限。没写的、看不懂的都当没给。"""
     _allow[assist_id] = {kind: given[kind] if isinstance(given.get(kind), str) and given[kind] in LEVELS else "never" for kind in ALLOW}

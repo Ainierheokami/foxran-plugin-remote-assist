@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 
 from . import broker, store
 
 
-def assisted_place(session_ctx: Any) -> Optional[Any]:
-    from app.projects.environments import Place
+def _plain(value: Any) -> str:
+    """对方的程序报来的，压成一行、别太长：不让它在提示词里另起一段。"""
+    return " ".join(str(value or "").split())[:80]
 
-    assist = store.for_session(str(session_ctx.session_id))
-    if assist is None:
-        return None
+
+def describe(assist: Dict[str, Any]) -> List[str]:
+    """第一句是哪台、连没连着，后面是权限和要注意的。"""
     online = broker.online(assist)
     state = {"waiting": "还没连上", "ended": f"已经结束（{assist['end_reason']}）"}.get(assist["state"]) or ("连着" if online else "暂时没连着")
-    system = "，".join(value for value in (assist["info"].get("os"), assist["info"].get("user")) if value)
+    system = "，".join(value for key in ("os", "user") if (value := _plain(assist["info"].get(key))))
     facts = [f"「{assist['name']}」，正在接受远程协助的别人的电脑，{state}。{system}"]
     if online:
         facts.append(f"对方给的权限——{broker.allowed_text(broker.allow(assist['id']))}。只有对方能改，缺哪项可以用 request 去请。不用再问不等于可以随便动，照样只做和问题有关的。")
@@ -24,4 +25,11 @@ def assisted_place(session_ctx: Any) -> Optional[Any]:
         facts.append("对方的程序没有管理员权限，重启服务、改系统设置会失败。真需要时重新发起一次协助，让对方在同意页点「用管理员身份重新打开」。")
     if known := broker.known_before(assist):
         facts.append(known)
-    return Place("remote_computer", "对方的电脑", "remote_computer", facts)
+    return facts
+
+
+def assisted_place(session_ctx: Any) -> Optional[Any]:
+    from app.projects.environments import Place
+
+    assist = store.for_session(str(session_ctx.session_id))
+    return None if assist is None else Place("remote_computer", "对方的电脑", "remote_computer", describe(assist))

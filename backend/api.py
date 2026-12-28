@@ -20,7 +20,7 @@ from app.api.endpoints.auth import get_current_user_id, require_auth
 from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
 from app.logger import setup_logger
 
-from . import broker, config, program, store
+from . import broker, config, notify, program, store
 
 logger = setup_logger(__name__)
 
@@ -320,6 +320,7 @@ async def client_join(request: Request):
     broker.set_allow(assist["id"], body.allow)
     broker.touch(assist["id"])
     logger.info("[远程协助] %s 连上了", assist["id"])
+    notify.joined(assist["id"])
     return {"token": token, "seconds_left": max(0, int(assist["ends_at"] - time.time())), "consent_seconds": broker.CONSENT_SECONDS}
 
 
@@ -348,7 +349,9 @@ async def client_result(request: Request):
 
 @client.post(f"{CLIENT}/leave")
 async def client_leave(request: Request):
-    await broker.end((await _client(request))["id"], "对方断开了")
+    assist = await _client(request)
+    await broker.end(assist["id"], "对方断开了")
+    notify.left(assist["id"])
     return {"ok": True}
 
 

@@ -3,6 +3,7 @@
 ``plugin`` 是整个插件包；``web`` 是接好路由的假网页兼假客户端，数据都在临时目录里。
 """
 
+import asyncio
 import importlib.util
 import sys
 from pathlib import Path
@@ -39,7 +40,7 @@ def web(plugin, tmp_path, monkeypatch):
     from app.runtime import paths
     from app.server import custom_http_exception_handler
 
-    api, broker, program = (sys.modules[f"{NAME}.backend.{name}"] for name in ("api", "broker", "program"))
+    api, broker, notify, program = (sys.modules[f"{NAME}.backend.{name}"] for name in ("api", "broker", "notify", "program"))
     monkeypatch.setattr(paths, "DATA_DIR", tmp_path)
     monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
     for kept in ("_seen", "_waiting", "_allow", "_turn", "_told"):
@@ -47,7 +48,13 @@ def web(plugin, tmp_path, monkeypatch):
     monkeypatch.setattr(broker, "POLL_SECONDS", 0.3)
     monkeypatch.setattr(program, "warm", lambda: None)
     api._wrong.clear()
-    made = []
+    monkeypatch.setattr(notify, "_since", 0.0)
+    made, woken = [], []
+
+    async def fake_wake(assist, text):
+        woken.append((assist["session_id"], text))
+
+    monkeypatch.setattr(notify, "_wake", fake_wake)
 
     async def fake_session(request, user_id):
         made.append(request)
@@ -60,6 +67,7 @@ def web(plugin, tmp_path, monkeypatch):
     app.dependency_overrides[get_current_user_id] = lambda: "admin"
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("8.8.8.8", 1)), base_url="http://test")
     client.made = made
+    client.woken = woken  # 叫醒了哪个会话、说了什么；先等 told()
     client.app = app
     return client
 
@@ -74,6 +82,17 @@ async def join(web, code, allow=ALL_ASK, device="", **info):
 async def connect(web, allow=ALL_ASK, device="", **more):
     made = (await web.post("/api/v1/remote-assist", json={"name": "客户甲", "operator": "小林", **more})).json()
     return made, await join(web, made["code"], allow, device)
+
+
+async def told(web):
+    """等后台的叫醒都做完，取走到现在为止的。"""
+    notify = sys.modules[f"{NAME}.backend.notify"]
+    while notify._tasks:
+        await asyncio.gather(*notify._tasks)
+        await asyncio.sleep(0)
+    said = list(web.woken)
+    web.woken.clear()
+    return said
 
 
 async def answer(web, auth, allow=ALL_ASK, **result):

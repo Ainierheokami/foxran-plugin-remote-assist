@@ -35,10 +35,11 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE INDEX IF NOT EXISTS ops_assist ON ops(assist_id, created_at);
 CREATE INDEX IF NOT EXISTS assists_session ON assists(session_id);
 """
-# 后来加的列：哪台电脑
-_ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''"}
-# 不往外给的列：两个哈希，和第 1 版留在库里的权限（现在只由对方的程序决定）
-_HIDDEN = ("code_hash", "token_hash", "scope", "auto")
+# 后来加的列：哪台电脑；谁在哪发起的（JSON，叫醒时用）；上次为断开叫醒她的时间；到时间了、还没告诉她
+_ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''", "starter": "TEXT NOT NULL DEFAULT ''", "dropped_at": "REAL NOT NULL DEFAULT 0",
+          "timed_out": "INTEGER NOT NULL DEFAULT 0"}
+# 不往外给的列：两个哈希，第 1 版留在库里的权限（现在只由对方的程序决定），和叫醒她用的几项
+_HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out")
 
 
 def folder(assist_id: str) -> Path:
@@ -80,6 +81,7 @@ def _op(row: sqlite3.Row) -> Dict[str, Any]:
 
 def _expire(db: sqlite3.Connection) -> None:
     now = time.time()
+    db.execute("UPDATE assists SET timed_out=1 WHERE state='connected' AND ends_at<=?", (now,))
     for assist_id, reason in [
         *((row[0], "到时间了") for row in db.execute("SELECT id FROM assists WHERE state='connected' AND ends_at<=?", (now,))),
         *((row[0], "配对码过期，没有人连接") for row in db.execute("SELECT id FROM assists WHERE state='waiting' AND code_expires<=?", (now,))),
@@ -93,13 +95,15 @@ def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
     db.execute("UPDATE ops SET state='cancelled', done_at=?, text='协助已经结束' WHERE assist_id=? AND state IN ('queued','sent')", (now, assist_id))
 
 
-def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "") -> tuple[Dict[str, Any], str]:
+def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "",
+           starter: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], str]:
     """返回这次协助和配对码；配对码只在这里出现一次，库里只有哈希。"""
     code, now, assist_id = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH)), time.time(), uuid.uuid4().hex[:12]
     with _lock, closing(_connect()) as db, db:
         _expire(db)
-        db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?)",
-                   (assist_id, name, operator, minutes, session_id, now, _hash(code), now + CODE_SECONDS, device_id))
+        db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?)",
+                   (assist_id, name, operator, minutes, session_id, now, _hash(code), now + CODE_SECONDS, device_id,
+                    json.dumps(starter, ensure_ascii=False) if starter else ""))
     found = get(assist_id)
     assert found is not None
     return found, code
@@ -132,6 +136,36 @@ def list_assists() -> List[Dict[str, Any]]:
         _expire(db)
         rows = db.execute("SELECT * FROM assists ORDER BY created_at DESC LIMIT 200").fetchall()
     return [item for row in rows if (item := _assist(row))]
+
+
+def starter(assist_id: str) -> Dict[str, Any]:
+    """在聊天里发起时记下的 user_id、user_name、conversation；网页上新建的没有。"""
+    with _lock, closing(_connect()) as db:
+        row = db.execute("SELECT starter FROM assists WHERE id=?", (assist_id,)).fetchone()
+    return json.loads(row["starter"]) if row and row["starter"] else {}
+
+
+def connected() -> List[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        rows = db.execute("SELECT * FROM assists WHERE state='connected'").fetchall()
+    return [item for row in rows if (item := _assist(row))]
+
+
+def take_timed_out() -> List[Dict[str, Any]]:
+    """连着的时候到时间的，每个只给一次。谁读库都可能顺带把它判成结束，所以记在库里。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        rows = db.execute("UPDATE assists SET timed_out=0 WHERE timed_out=1 RETURNING *").fetchall()
+    return [item for row in rows if (item := _assist(row))]
+
+
+def claim_drop(assist_id: str, seen: float, quiet: float) -> bool:
+    """这次断开要不要叫醒她；要的话顺手记下。说过之后对方没再连上过，或者离上次不到 quiet 秒，就不再叫。"""
+    now = time.time()
+    with _lock, closing(_connect()) as db, db:
+        return bool(db.execute("UPDATE assists SET dropped_at=? WHERE id=? AND (dropped_at=0 OR (dropped_at<? AND dropped_at<=?))",
+                               (now, assist_id, seen, now - quiet)).rowcount)
 
 
 def join(code: str, info: Dict[str, Any], device_key: str = "") -> Optional[tuple[Dict[str, Any], str]]:

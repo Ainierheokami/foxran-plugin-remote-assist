@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.logger import setup_logger
 
-from .backend import broker, place, store
+from .backend import broker, notify, place, store
 from .backend.api import CLIENT, DEBUG, DOWNLOAD, router
 from .backend.tools import TOOLS
 
@@ -71,6 +71,7 @@ async def enable() -> None:
     register_release_hook(OWNER, _session_released)
     if _sweeping is None:
         _sweeping = asyncio.create_task(_sweep())
+    notify.start()
     logger.info("远程协助插件已启用")
 
 
@@ -85,6 +86,7 @@ async def disable() -> None:
     if _sweeping is not None:
         _sweeping.cancel()
         _sweeping = None
+    notify.stop()
     if live is not None:
         await live.shutdown()
     await broker.close()
