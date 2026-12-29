@@ -18,8 +18,8 @@ from app.runtime.proxy import current_proxy
 logger = setup_logger(__name__)
 
 # 升级时两个一起改。校验值不对就不发给对方：这是要在别人电脑上跑的程序
-VERSION = "3.0"
-SHA256 = "f3d9f02534e44b8b80da0879bf1f7272aed26750315e126c8fd886ac0c45a68a"
+VERSION = "3.1"
+SHA256 = "2bed4f29202ebfa5e940631f82e4e40397a6ff285fb859268c137eac6b4adeb4"
 URL = f"https://github.com/Ainierheokami/foxran-remote-assist/releases/download/v{VERSION}/FoxranAssist.exe"
 MAX_BYTES = 20_000_000
 RETRY_SECONDS = 30.0  # 刚失败过就先不再去下，免得来一个请求就往外连一次
