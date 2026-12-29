@@ -3,7 +3,7 @@ manifest_version: 1
 extension:
   id: "remote_assist"
   name: "远程协助"
-  version: "3.1.3"
+  version: "3.2.0"
   type: "tool"
   description: "帮别人查电脑问题。在网页或聊天里发起，对方打开一个小程序（Windows，不用安装，内网也能连）、点同意后，agent 就能查系统信息、看文件、截屏、运行命令。给哪些权限只由对方在自己电脑上定，随时能改、能断开。"
   author: "Ainierheokami"
