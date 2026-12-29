@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
 from app.runtime import paths
 
@@ -24,6 +24,7 @@ CODE_SECONDS = 10 * 60
 ENDED_SECONDS = 10 * 60  # 结束后钥匙再留一会儿，好让对方收到加密的“已经结束”
 KEEP_SECONDS = 30 * 86400
 OPEN = ("queued", "sent")
+Account = Tuple[str, str]  # 平台、账号
 _lock = threading.Lock()
 # 每个库里还有效的配对编号和连接编号的哈希。不在里面的不用开库：乱试的请求再多也只是查一次内存
 _alive: Dict[Path, Set[str]] = {}
@@ -47,6 +48,24 @@ _ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''", "starter": "TEXT NOT NULL DEF
           "code_key": "TEXT NOT NULL DEFAULT ''", "link": "TEXT NOT NULL DEFAULT ''", "link_n": "INTEGER NOT NULL DEFAULT 0"}
 # 不往外给的列：两个哈希，第 1 版留在库里的权限（现在只由对方的程序决定），和叫醒她用的几项
 _HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out", "code_key", "link", "link_n")
+
+
+class Taken(Exception):
+    """这时候不能再发起。内容可以直接给她看。"""
+
+
+def account(starter: Dict[str, Any]) -> Account:
+    """发起人的平台和账号。网页里的没有平台。"""
+    return str((starter.get("conversation") or {}).get("platform") or ""), str(starter.get("user_id") or "")
+
+
+def by_admin(starter: Dict[str, Any]) -> bool:
+    """网页新建的、超管发起的。没记 admin 的是以前的，那时只有超管能发起。"""
+    return bool(starter.get("admin", True))
+
+
+def _starter(row: sqlite3.Row) -> Dict[str, Any]:
+    return json.loads(row["starter"]) if row["starter"] else {}
 
 
 def folder(assist_id: str) -> Path:
@@ -135,13 +154,24 @@ def waiting_code(assist: Dict[str, Any]) -> str:
 
 
 def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "",
-           starter: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], str]:
-    """返回这次协助和配对码。库里只有从配对码算出来的钥匙。"""
+           starter: Optional[Dict[str, Any]] = None, most: Optional[int] = None, only_one: Collection[Account] = ()) -> tuple[Dict[str, Any], str]:
+    """返回这次协助和配对码。库里只有从配对码算出来的钥匙。
+
+    most、only_one 是聊天里发起时的上限：一共最多几次没结束的；这些账号（同一个人的几个号）合起来只能有一次。
+    同一个聊天也只能有一次。都和新建放在一个事务里，两边同时发起不会都成。"""
     code, now, assist_id = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH)), time.time(), uuid.uuid4().hex[:12]
     key = seal.stretch(code)
     tag = _hash(seal.tag(key))
     with _lock, closing(_connect()) as db, db:
         _expire(db)
+        if starter:
+            still_open = db.execute("SELECT session_id, starter FROM assists WHERE state!='ended'").fetchall()
+            if any(row["session_id"] == session_id for row in still_open):
+                raise Taken("这个聊天里刚发起过一次，还没结束。")
+            if any(account(_starter(row)) in only_one for row in still_open):
+                raise Taken("发起人已经有一次没结束的协助，同时只能有一次。先到那边结束它，或者等它到时间。")
+            if most is not None and len(still_open) >= most:
+                raise Taken("没结束的协助已经到上限了，先结束几次。")
         db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter,code_key) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?,?)",
                    (assist_id, name, operator, minutes, session_id, now, tag, now + CODE_SECONDS, device_id,
                     json.dumps(starter, ensure_ascii=False) if starter else "", key.hex()))
@@ -267,12 +297,13 @@ def _recognise(db: sqlite3.Connection, row: sqlite3.Row, info: Dict[str, Any], k
     """按客户端带来的编号认电脑；没见过的记成新的一台。以真正连上来的为准，不管新建时选的是哪台。"""
     device_id = ""
     known = db.execute("SELECT id, name FROM devices WHERE key_hash=?", (_hash(key),)).fetchone() if key else None
-    name = row["name"] or _named(info, known)
+    trusted = by_admin(_starter(row))  # 别人给这台电脑起的名字，不给不是超管的发起人看，他起的也不进电脑名单
+    name = row["name"] or _named(info, known if trusted else None)
     if key:
         device_id = known["id"] if known else uuid.uuid4().hex[:12]
         db.execute("INSERT INTO devices(id,key_hash,name,info,created_at,last_seen) VALUES (?,?,?,?,?,?) "
                    "ON CONFLICT(id) DO UPDATE SET info=excluded.info, last_seen=excluded.last_seen",
-                   (device_id, _hash(key), name, json.dumps(info, ensure_ascii=False), now, now))
+                   (device_id, _hash(key), name if trusted else _named(info, None), json.dumps(info, ensure_ascii=False), now, now))
     if row["device_id"] and row["device_id"] != device_id:
         info = {**info, "notice": "和新建时选的不是同一台电脑"}
     return db.execute("UPDATE assists SET name=?, device_id=?, info=? WHERE id=? RETURNING *", (name, device_id, json.dumps(info, ensure_ascii=False), row["id"])).fetchone()
@@ -301,12 +332,14 @@ def forget_device(device_id: str) -> None:
 
 
 def earlier(assist: Dict[str, Any], limit: int = 3) -> List[Dict[str, Any]]:
-    """同一台电脑以前的几次协助，新的在前，带着每一步。"""
+    """同一台电脑以前的几次协助，新的在前，带着每一步。这次的发起人不是超管的话，只有他自己发起过的。"""
     if not assist["device_id"]:
         return []
+    mine = starter(assist["id"])
     with _lock, closing(_connect()) as db:
-        rows = db.execute("SELECT * FROM assists WHERE device_id=? AND id!=? AND connected_at IS NOT NULL ORDER BY connected_at DESC LIMIT ?",
-                          (assist["device_id"], assist["id"], limit)).fetchall()
+        rows = db.execute("SELECT * FROM assists WHERE device_id=? AND id!=? AND connected_at IS NOT NULL ORDER BY connected_at DESC",
+                          (assist["device_id"], assist["id"])).fetchall()
+    rows = [row for row in rows if by_admin(mine) or account(_starter(row)) == account(mine)][:limit]
     return [{**item, "ops": ops(item["id"])} for row in rows if (item := _assist(row))]
 
 

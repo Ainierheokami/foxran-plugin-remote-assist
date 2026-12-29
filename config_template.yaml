@@ -13,14 +13,18 @@ minutes: 120
 # 下面几项防有人捣乱，平时不用改。
 
 # 同时最多几次协助（等着连接的也算）。
-# 谁能让她在聊天里发起：off 不许、admin 只有超管、anyone 所有人（配对码只私聊给本人）
+# 谁能让她在聊天里发起：off 不许、admin 只有超管、listed 超管和下面名单里的人、anyone 所有人（配对码只私聊给本人）
 chat_start: admin
+
+# 名单，写成「平台:账号」，如 "onebot:12345"。chat_start 是 listed 时才用
+chat_people: []
 
 # 聊天里发起的协助能用哪些：folder 看文件、screenshot 看屏幕、run 运行命令、write_file 改文件、control 键盘鼠标。
 # 没写的，对方给了也用不了；写了的，还是要对方在自己电脑上同意
 chat_kinds: [folder, screenshot, run, write_file, control]
 
-# 只听发起的人。改成 false，别的超管也能指挥；普通群友一直不行
+# 只听发起的人：在群里发起的也搬到他和她的私聊里做，查到的内容不进群。
+# 改成 false，超管在群里发起的就留在群里，那里的超管都能指挥。不是超管发起的，一直是搬到私聊
 owner_only: true
 
 max_open: 20

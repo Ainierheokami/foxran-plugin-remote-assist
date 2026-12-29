@@ -229,10 +229,11 @@ async def test_a_group_member_cannot_borrow_the_turn(web, group):
 async def test_no_known_starter_or_no_longer_an_admin_means_no_rights(web, group):
     from app.projects.access import is_superadmin
 
-    _, code = store.create("甲", "老王", 60, GROUP)  # 没记下是谁发起的
+    unknown, code = store.create("甲", "老王", 60, GROUP)  # 没记下是谁发起的
     await join(web, code)
     ctx, _ = await wake_turn(group.session)
     assert not is_superadmin(ctx)
+    store.end(unknown["id"], "换一次")
 
     _, code = starting(group.session)
     group.admins.clear()  # 发起之后被撤了

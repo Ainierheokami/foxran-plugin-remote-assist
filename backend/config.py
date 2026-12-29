@@ -28,6 +28,7 @@ LIMITS: Dict[str, tuple[str, int, int]] = {
 
 
 # 聊天里发起的协助能用的几项，和对方程序里的权限同名
+MAX_PEOPLE = 200
 KINDS = ("folder", "screenshot", "run", "write_file", "control")
 
 
@@ -35,9 +36,10 @@ class RemoteAssistConfig(BaseModel):
     site_url: str = ""
     operator: str = ""
     minutes: int = 120
-    chat_start: Literal["off", "admin", "anyone"] = "admin"  # 谁能让她在聊天里发起
+    chat_start: Literal["off", "admin", "listed", "anyone"] = "admin"  # 谁能让她在聊天里发起
+    chat_people: List[str] = []  # listed 时除了超管还有谁，写成 平台:账号
     chat_kinds: List[Literal["folder", "screenshot", "run", "write_file", "control"]] = list(KINDS)
-    owner_only: bool = True  # 聊天里发起的，只听发起的人
+    owner_only: bool = True  # 超管在群里发起的也搬到私聊里做，只听他一个人的；不是超管发起的一直这样
     max_open: int = 20
     max_connected: int = 10
     tries_per_source: int = 10
@@ -97,9 +99,18 @@ def _site_problem(url: str) -> str:
     return ""
 
 
+def _person(text: str) -> str:
+    platform, _, account = (part.strip() for part in text.partition(":"))
+    if not platform or not account or any(char.isspace() for char in platform + account):
+        raise ValueError(f"名单里的「{text.strip()[:60]}」写得不对，要写成 平台:账号，比如 onebot:12345")
+    return f"{platform.lower()}:{account}"
+
+
 def validate(raw: dict) -> RemoteAssistConfig:
     if unknown := sorted(set(raw) - set(RemoteAssistConfig.model_fields)):
         raise ValueError(f"未知配置项: {', '.join(map(str, unknown))}")
+    if raw.get("chat_start") is False:  # YAML 把不带引号的 off 读成 False
+        raw = {**raw, "chat_start": "off"}
     try:
         cfg = RemoteAssistConfig(**raw)
     except ValidationError as exc:
@@ -114,6 +125,9 @@ def validate(raw: dict) -> RemoteAssistConfig:
     cfg.chat_kinds = [kind for kind in KINDS if kind in cfg.chat_kinds]
     if "control" in cfg.chat_kinds and "screenshot" not in cfg.chat_kinds:
         raise ValueError("要能操作键盘鼠标，得同时能看屏幕")
+    cfg.chat_people = list(dict.fromkeys(map(_person, filter(str.strip, cfg.chat_people))))
+    if len(cfg.chat_people) > MAX_PEOPLE:
+        raise ValueError(f"能发起的名单最多 {MAX_PEOPLE} 个")
     for key, (label, low, high) in LIMITS.items():
         if not low <= getattr(cfg, key) <= high:
             raise ValueError(f"「{label}」是 {low} 到 {high}")

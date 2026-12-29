@@ -21,7 +21,7 @@ from app.logger import setup_logger
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 
 from . import live as realtime
-from . import store
+from . import rules, store
 from .live import Frame, Live, LiveError
 
 logger = setup_logger(__name__)
@@ -160,15 +160,13 @@ class RemoteControlTool(BaseTool):
 
     async def execute(self, action: str = "", title: str = "", view: Optional[Dict[str, Any]] = None, steps: Optional[List[Dict[str, Any]]] = None,
                       wait: float = 0, window: str = "", session_ctx: Optional[Any] = None, **kwargs: Any) -> ToolResult:
-        from app.projects.access import is_superadmin, refuse
-
         if session_ctx is None or getattr(session_ctx, "is_subagent", False):
             return self._no("实时操控只能在绑定了这次协助的会话里用。")
-        if not is_superadmin(session_ctx):
-            return self._no(refuse(session_ctx, "只有超管可以操作对方的电脑。"))
         assist = await asyncio.to_thread(store.for_session, str(session_ctx.session_id))
         if assist is None:
             return self._no("这个会话没有连着别人的电脑。让用户在网页「远程协助」里新建一次。")
+        if why := rules.not_theirs(assist, session_ctx):
+            return self._no(why)
         live = realtime.current(assist["id"])
         try:
             if action == "start":
