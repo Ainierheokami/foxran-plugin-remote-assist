@@ -261,7 +261,7 @@ async def stop_live(assist_id: str, _: bool = Depends(require_auth)):
     now = live.current(assist_id)
     if now is None:
         raise HTTPException(status_code=404, detail="现在没有在实时操控")
-    if now.purpose == "watch":
+    if now.purpose != "control":
         feed.stop(assist_id, "协助人在网页上停了")
     else:
         now.stop("协助人在网页上叫停了，先问清楚再决定要不要接着做")
@@ -612,7 +612,7 @@ async def client_leave(request: Request):
     return call.answer(ok=True)
 
 
-# ---- 本机接口：给同一台机器上的程序看画面 ----
+# ---- 本机接口：给同一台机器上的程序看画面、操作一个窗口 ----
 
 class FeedNone(BaseModel):
     pass
@@ -631,9 +631,20 @@ class FeedFrame(FeedAssist):
     wait: float = Field(2, ge=0, le=8, allow_inf_nan=False)
 
 
-async def _feed_body(request: Request, model: Any) -> Any:
+class FeedControl(FeedAssist):
+    window: str = Field(..., min_length=1, max_length=40)
+    title: str = Field("", max_length=80)
+
+
+class FeedAct(FeedAssist):
+    on: int = Field(0, ge=0, le=2 ** 53, strict=True)
+    steps: List[Dict[str, Any]] = Field(..., min_length=1, max_length=live.MAX_STEPS)
+    wait: bool = True
+
+
+async def _feed_body(request: Request, model: Any, control: bool = False) -> Any:
     """每个入口都先过这里：宿主对这几个地址不查登录，验过了才读内容。"""
-    if refused := await asyncio.to_thread(feed.closed, request):
+    if refused := await asyncio.to_thread(feed.closed, request, control):
         raise HTTPException(status_code=refused[0], detail=refused[1])
     return await _body(request, model)
 
@@ -698,9 +709,10 @@ async def feed_frame(request: Request):
         if (newer := live.current(body.id)) is not None:
             return _not_ready(newer)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    paused = {"X-Paused": now.paused} if now.paused else {}
     if frame is None:
-        return Response(status_code=204, headers=_PRIVATE)
-    headers = {**_PRIVATE, "X-Frame": str(now.picture(frame)), "X-Size": f"{frame.w},{frame.h}", "X-Rect": ",".join(str(round(value)) for value in frame.rect),
+        return Response(status_code=204, headers={**_PRIVATE, **paused})
+    headers = {**_PRIVATE, **paused, "X-Frame": str(now.picture(frame)), "X-Size": f"{frame.w},{frame.h}", "X-Rect": ",".join(str(round(value)) for value in frame.rect),
                "X-Age-Ms": str(max(0, round((time.monotonic() - frame.got) * 1000)))}
     if frame.cursor:
         headers["X-Cursor"] = ",".join(str(round(value)) for value in frame.cursor)
@@ -711,6 +723,57 @@ async def feed_frame(request: Request):
 async def feed_stop(request: Request):
     body = await _feed_body(request, FeedAssist)
     feed.leave(body.id, feed.LOCAL)
+    return {"ok": True}
+
+
+@client.post(f"{FEED}/control", status_code=202)
+async def feed_control(request: Request):
+    body = await _feed_body(request, FeedControl, control=True)
+    assist = await asyncio.to_thread(_found, body.id)
+    try:
+        await feed.control(assist, body.window, body.title.strip() or "操作这个窗口")
+    except live.LiveError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    now = live.current(body.id)
+    if now is None:  # 刚查完到去开之间断了
+        raise HTTPException(status_code=409, detail=feed.error(body.id) or "没有开起来，再试一次")
+    return {"state": now.state}
+
+
+ACT_BODY = (64_000, 5.0)
+_arriving = asyncio.Lock()  # 先来的先读完、先发出去。读内容要等，不排队的话后来的可能抢到前面
+
+
+def _act_failed(exc: live.LiveError) -> JSONResponse:
+    more = {"step": exc.step, "paused": exc.paused, "sent": exc.sent} if isinstance(exc, feed.ActFailed) else {"step": None, "paused": "", "sent": False}
+    return JSONResponse({"detail": str(exc), **more}, status_code=409)
+
+
+@client.post(f"{FEED}/act")
+async def feed_act(request: Request):
+    """验令牌不进线程，不然同时来的两个会乱了先后。"""
+    if refused := feed.closed(request, control=True):
+        raise HTTPException(status_code=refused[0], detail=refused[1])
+    try:
+        async with _arriving:
+            body = await _body(request, FeedAct, ACT_BODY)
+            future = feed.act(body.id, body.on, body.steps, body.wait)
+        if future is not None:
+            done = await asyncio.shield(future)
+            if not done.ok:
+                raise feed.failed(body.id, done)
+    except live.LiveError as exc:
+        return _act_failed(exc)
+    return {"ok": True}
+
+
+@client.post(f"{FEED}/hold")
+async def feed_hold(request: Request):
+    body = await _feed_body(request, FeedAssist, control=True)
+    try:
+        feed.hold(body.id)
+    except live.LiveError as exc:
+        return _act_failed(exc)
     return {"ok": True}
 
 

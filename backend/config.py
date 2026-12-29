@@ -39,6 +39,7 @@ class RemoteAssistConfig(BaseModel):
     feed_enabled: bool = False
     feed_token: str = Field("", repr=False)
     feed_lan: bool = False
+    feed_control: bool = False
 
     def shown_operator(self) -> str:
         return self.operator or "Foxran 助手"

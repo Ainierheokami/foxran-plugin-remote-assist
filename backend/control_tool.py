@@ -172,6 +172,8 @@ class RemoteControlTool(BaseTool):
         live = realtime.current(assist["id"])
         if live is not None and live.purpose == "watch":
             live = None  # 网页或本机程序只看的，不是她的；start 时会自动顶掉
+        if live is not None and live.purpose == "program":
+            return self._no(realtime.PROGRAM_BUSY + "：在 GameSight 里停，或者在网页的协助详情里点停止。")
         try:
             if action == "start":
                 return self._yes(await self._start(assist, live, view, title, session_ctx))

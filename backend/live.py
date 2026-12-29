@@ -61,6 +61,8 @@ PAUSED = {
     "secure": "对方的电脑停在管理员确认框或锁屏上，那里碰不了。请对方自己处理完再继续",
 }
 
+PROGRAM_BUSY = "GameSight 正在操作这台电脑，先让它停"
+
 
 class LiveError(Exception):
     """做不成的原因，写成能直接给模型或人看的话。"""
@@ -143,18 +145,39 @@ _STEPS = {
 _STEP_RANGES = {"ms": (0, MAX_ACT_MS), "count": (1, 3), "cps": (1, 500), "dx": (-100, 100), "dy": (-100, 100)}
 _FORBIDDEN = ({"win", "l"}, {"ctrl", "alt", "del"}, {"ctrl", "alt", "delete"})
 
+# 本机程序操作一个窗口时能用的：不能打字、不能按组合键，多了按扫描码按住松开、转视角
+_PROGRAM_STEPS = {
+    **{do: (must, may - {"part"}) for do, (must, may) in _STEPS.items() if do in ("move", "click", "down", "up", "drag", "scroll", "wait")},
+    "press": ({"scan"}, set()), "release": ({"scan"}, set()), "turn": ({"dx", "dy"}, {"ms"}),
+}
+_TURN_MOST = 10_000
+_WIN_KEYS = (0xE05B, 0xE05C)
 
-def _bad_step(step: Any, w: int, h: int) -> str:
+
+def _whole(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _bad_step(step: Any, w: int, h: int, program: bool = False) -> str:
     """这一步哪里不对；没问题返回空。"""
-    if not isinstance(step, dict) or not isinstance(step.get("do"), str) or step["do"] not in _STEPS:
-        return f"do 只能是 {'、'.join(_STEPS)}"
+    can = _PROGRAM_STEPS if program else _STEPS
+    if not isinstance(step, dict) or not isinstance(step.get("do"), str) or step["do"] not in can:
+        return f"do 只能是 {'、'.join(can)}"
     do = step["do"]
-    must, may = _STEPS[do]
+    must, may = can[do]
     given = set(step) - {"do"}
     if missing := must - given:
         return f"{do} 要写 {'、'.join(sorted(missing))}"
     if extra := given - must - may:
         return f"{do} 没有 {'、'.join(sorted(extra))} 这个参数"
+    if do in ("press", "release"):
+        if not (_whole(step["scan"], 1, 0x7F) or _whole(step["scan"], 0xE001, 0xE07F)):
+            return "scan 是键的扫描码，1 到 127，扩展键加 0xE000"
+        return "不能按 Win 键" if step["scan"] in _WIN_KEYS else ""
+    if do == "turn":
+        if not (_whole(step["dx"], -_TURN_MOST, _TURN_MOST) and _whole(step["dy"], -_TURN_MOST, _TURN_MOST)):
+            return f"dx、dy 是 -{_TURN_MOST} 到 {_TURN_MOST} 的整数"
+        return "" if _whole(step.get("ms", 0), 0, 5000) else "ms 是 0 到 5000 的整数"
     if ("x" in step) != ("y" in step):
         return "x、y 要么都写，要么都不写"
     if "part" in step and (not isinstance(step["part"], int) or isinstance(step["part"], bool) or not 0 < step["part"] < 2 ** 31):
@@ -197,15 +220,15 @@ def _bad_step(step: Any, w: int, h: int) -> str:
 def _step_ms(step: Dict[str, Any]) -> float:
     if step["do"] == "type":
         return len(step["text"]) * 1000 / step.get("cps", 25)
-    return step.get("ms", {"move": 300, "drag": 500, "until_change": 3000, "key": 40}.get(step["do"], 50))
+    return step.get("ms", {"move": 300, "drag": 500, "until_change": 3000, "key": 40, "turn": 0}.get(step["do"], 50))
 
 
-def check_steps(steps: Any, w: int, h: int) -> float:
+def check_steps(steps: Any, w: int, h: int, program: bool = False) -> float:
     """不对就说清是第几步；对的话返回大约要做多少毫秒。"""
     if not isinstance(steps, (list, tuple)) or not 1 <= len(steps) <= MAX_STEPS:
         raise LiveError(f"steps 要有 1 到 {MAX_STEPS} 步")
     for number, step in enumerate(steps, 1):
-        if problem := _bad_step(step, w, h):
+        if problem := _bad_step(step, w, h, program):
             raise LiveError(f"第 {number} 步不对：{problem}。这一串都没有做")
     total = sum(_step_ms(step) for step in steps)
     if total > MAX_ACT_MS:
@@ -215,7 +238,17 @@ def check_steps(steps: Any, w: int, h: int) -> float:
 
 def by_part(steps: Sequence[Dict[str, Any]]) -> bool:
     """整串都不看图上的坐标：有按控件点的，别的也都不带位置。"""
-    return any("part" in step for step in steps) and not any("x" in step or "path" in step or "rect" in step for step in steps)
+    return any("part" in step for step in steps) and not placed(steps)
+
+
+def placed(steps: Sequence[Dict[str, Any]]) -> bool:
+    """有没有哪一步写了图上的位置。"""
+    return any("x" in step or "path" in step or "rect" in step for step in steps)
+
+
+def lets_go(steps: Any) -> bool:
+    """整串都是松开按键、松开鼠标。"""
+    return isinstance(steps, list) and bool(steps) and all(isinstance(step, dict) and step.get("do") in ("release", "up") for step in steps)
 
 
 def scale_steps(steps: Sequence[Dict[str, Any]], kx: float, ky: float) -> List[Dict[str, Any]]:
@@ -262,12 +295,13 @@ class _Link:
 class Live:
     """一次协助里的一场操控。用 :func:`start` 开。"""
 
-    def __init__(self, assist_id: str, view: Dict[str, Any], control: bool, title: str, purpose: str = "control") -> None:
+    def __init__(self, assist_id: str, view: Dict[str, Any], control: bool, title: str, purpose: str = "control", only: str = "") -> None:
         self.id = uuid.uuid4().hex[:12]
         self.assist_id = assist_id
         self.view = self._wanted = view
         self.control = control
-        self.purpose = purpose  # control 是 agent 开的；watch 是只看的，什么时候停由 feed.py 管
+        self.purpose = purpose  # control 是 agent 开的；watch 是只看的，program 是本机程序在操作，这两种什么时候停由 feed.py 管
+        self.only = only  # 只能操作这一个窗口，由对方的程序强制
         self.title = title
         self.state = "calling"  # calling 等客户端来连 / asking 等对方同意 / ready / lost 断线 / ended
         self.paused = ""
@@ -280,7 +314,7 @@ class Live:
         self.names: Dict[int, str] = {}  # 最近列过的控件叫什么，写记录用
         self.doing = self.title
         self.frame: Optional[Frame] = None
-        self.recent: Deque[Frame] = deque(maxlen=60)  # 只有位置和时间，不带图
+        self.recent: Deque[Frame] = deque(maxlen=round(FRAME_MEMORY_SECONDS) * 30)  # 只有位置和时间，不带图
         self._view_from = 0  # 从第几帧起是现在的画面范围
         self._link: Optional[_Link] = None
         self._bell = asyncio.Event()
@@ -307,6 +341,18 @@ class Live:
     def picture(self, frame: Frame) -> int:
         """给旁观的人用的画面编号：换了一场也接着往上走，不会和上一场的撞上。"""
         return self._pics + frame.pic
+
+    def frame_at(self, number: int) -> Frame:
+        """旁观的人说的编号换回这一场的那一帧。上一场的、没给过的、太旧的都不认。"""
+        n = number - self._pics
+        if n < 1:
+            raise LiveError("那张图是上一场的，坐标不能用了。先取新的画面再做")
+        if self.frame is not None and self.frame.pic == n:
+            return self.frame  # 内容没变，用最新的位置：窗口可能挪过
+        for frame in reversed(self.recent):
+            if frame.n == n:
+                return frame
+        raise LiveError("没有这张图，或者太旧了。先取新的画面再做")
 
     async def until(self, ready: Callable[[], bool], timeout: float) -> bool:
         """等到 ready 为真，或者到时间。这一场停了就抛 Ended。"""
@@ -355,20 +401,21 @@ class Live:
         if self.paused:
             raise LiveError(PAUSED[self.paused])
         now = time.monotonic()
+        program = self.purpose == "program"
         if on is None:
-            spent, number = check_steps(steps, 0, 0), 0
-            if not by_part(steps):
-                raise LiveError("还没看过画面，不能写坐标，先 look")
+            spent, number = check_steps(steps, *((MAX_SIDE, MAX_SIDE) if program else (0, 0)), program), 0
+            if placed(steps) if program else not by_part(steps):
+                raise LiveError("写了坐标就要写 on：是哪张图上的" if program else "还没看过画面，不能写坐标，先 look")
         else:
             if not self.same_view(on):
                 raise LiveError("画面范围已经换了，这些坐标是旧图上的，看了新图再做")
-            spent, number = check_steps(steps, on.w, on.h), on.n
+            spent, number = check_steps(steps, on.w, on.h, program), on.n
         if on is not None and now - on.got > FRAME_MEMORY_SECONDS:
             # 想得太久，对方已经不记得那一帧了。画面一直没变的话，用最新的帧号是一回事
             if self.frame is None or self.frame.pic != on.pic:
                 raise LiveError("那张图太旧了，画面后来变过。先看新的画面再做")
             number = self.frame.n
-        if len(self._acts) >= MAX_PENDING:
+        if len(self._acts) >= MAX_PENDING and not (program and lets_go(steps)):  # 松开的一定要发得出去
             raise LiveError("前面的动作还没做完，等一等再发")
         self._used = now
         self._seq += 1
@@ -394,6 +441,10 @@ class Live:
         if self._link is not None and self.state == "ready":
             self._link.send(t="cancel")
         self._drop_acts(why)
+
+    def hold(self) -> None:
+        """还按着键：对方的程序 3 秒没听到动静就会全部松开。"""
+        self._ready().send(t="hold")
 
     async def set_view(self, view: Dict[str, Any]) -> Frame:
         """换画面范围，返回新范围的第一张图。没换成就保持原来的。"""
@@ -445,7 +496,7 @@ class Live:
     def _ended(self) -> Ended:
         if self.replaced:
             return Replaced(self.reason)
-        what = "实时操控已经结束" if self.purpose == "control" else "画面停了"
+        what = "画面停了" if self.purpose == "watch" else "实时操控已经结束"
         return Refused(f"对方没有同意：{self.reason}") if self.refused else Ended(f"{what}：{self.reason}")
 
     def _ready(self) -> _Link:
@@ -511,6 +562,8 @@ class Live:
         if _lives.get(self.assist_id) is self:
             del _lives[self.assist_id]
         if self._link is not None:
+            if self.purpose == "program":
+                self._link.send(t="cancel")  # 先把按着的键松开
             self._link.send(t="stop", reason=reason[:200])
             self._link.finish()
             self._link = None
@@ -553,7 +606,7 @@ class Live:
             self._drop_replies("对方重新连了一次，再试一次")
             old.stuck.set()  # 旧的多半已经断了，不等它把话发完
         self.state, self.paused = "asking", ""
-        link.send(t="start", id=self.id, title=self.title, control=self.control, view=self.view)
+        link.send(t="start", id=self.id, title=self.title, control=self.control, view=self.view, **({"only": self.only, "game": True} if self.only else {}))
         self._ring()
 
     def _detach(self, link: _Link) -> None:
@@ -592,6 +645,12 @@ class Live:
             self._list(message)
             can = message.get("can")
             self.can = [item for item in can if isinstance(item, str)][:20] if isinstance(can, list) else []
+            if self.purpose == "program":
+                if "game" not in self.can:  # 老程序不认识 only，不能让它放开整个桌面
+                    self._end("对方的程序版本太旧，不会只操作一个窗口，请对方重新下载")
+                elif not self.control:
+                    self._declined()
+                    self._end("只让看，没让动键盘鼠标", refused=True)
         elif kind == "refused":
             self._declined()
             self._end(_words(message) or "没说原因", refused=True)
@@ -625,8 +684,10 @@ class Live:
 
     def _declined(self) -> None:
         """是对方自己不让看的，不是断线、没人看这些。当场就记，免得别的程序抢在收尾前又来要。"""
-        if self.purpose == "watch":
+        if self.purpose != "control":
             declined[self.assist_id] = time.monotonic()
+        if self.purpose == "program":
+            declined_control[self.assist_id] = time.monotonic()
 
     def _list(self, message: Dict[str, Any]) -> None:
         for key, most in (("screens", 16), ("windows", 200)):
@@ -691,7 +752,8 @@ def _split(data: bytes) -> tuple[Dict[str, Any], bytes]:
 
 
 _lives: Dict[str, Live] = {}
-declined: Dict[str, float] = {}  # 只看的一场被对方拒绝或停掉的时刻，feed.py 用
+declined: Dict[str, float] = {}  # 只看的、本机程序操作的一场被对方拒绝或停掉的时刻，feed.py 用
+declined_control: Dict[str, float] = {}  # 其中本机程序操作的；网页上点了看画面，这个也不清
 _pics: Dict[str, int] = {}  # 上一场的画面编到了多少
 _greeting: Dict["asyncio.Task[Optional[Live]]", str] = {}  # 正在核对的连接 -> 来源，先来的在前
 
@@ -719,6 +781,7 @@ def end_for(assist_id: str, reason: str) -> None:
         live.stop(reason)
     _pics.pop(assist_id, None)
     declined.pop(assist_id, None)
+    declined_control.pop(assist_id, None)
 
 
 async def shutdown() -> None:
@@ -731,14 +794,14 @@ async def shutdown() -> None:
         await asyncio.sleep(0.2)
 
 
-async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control") -> Live:
+async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control", only: str = "") -> Live:
     """开一场，等到对方同意、第一张画面到了才返回。"""
     view = check_view(view)
     if assist["state"] != "connected":
         raise LiveError("协助已经结束，或者对方还没连上")
     before = _lives.get(assist["id"])
-    if before is not None and not (before.purpose == "watch" and purpose == "control"):
-        raise LiveError("这次协助已经有一场实时操控在进行")
+    if before is not None and (before.purpose != "watch" or purpose == "watch"):
+        raise LiveError(PROGRAM_BUSY if before.purpose == "program" else "这次协助已经有一场实时操控在进行")
     if not broker.online(assist):
         raise LiveError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
     if broker.allow(assist["id"])["screenshot"] == "never":
@@ -746,7 +809,7 @@ async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, c
     if before is not None:  # 从这里到登记新的之间不能有 await，不然别人会插进来
         before.replaced = True
         before.stop("协助人要开始操控，换成新的一场")
-    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80], purpose)
+    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80], purpose, only)
     broker.wake(assist["id"])
     try:
         if not await live._until(lambda: live.state != "calling", CALL_SECONDS):
