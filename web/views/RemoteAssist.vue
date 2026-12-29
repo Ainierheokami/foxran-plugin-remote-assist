@@ -158,7 +158,7 @@ const ago = (time: number) => {
 const clock = (time: number) => new Date(time * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const tone = (op: AssistOp) => op.state === 'done' ? 'text-green-600' : ['failed', 'refused'].includes(op.state) ? 'text-destructive' : ['queued', 'sent'].includes(op.state) ? 'text-amber-600' : 'text-muted-foreground'
 function describe(item: Assist) {
-  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? `已连接 · ${item.live.purpose === 'watch' ? '正在看画面' : '正在操控'}` : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
+  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? `已连接 · ${{ watch: '正在看画面', control: '正在操控', program: '程序在操作' }[item.live.purpose]}` : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
   return [state, item.info.os].filter(Boolean).join(' · ')
 }
 

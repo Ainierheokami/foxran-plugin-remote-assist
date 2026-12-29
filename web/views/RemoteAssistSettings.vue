@@ -23,16 +23,19 @@
               <label v-for="[value, label, about] in starts" :key="value" class="flex items-start gap-2 text-sm"><input v-model="config.chat_start" type="radio" name="ra-start" :value="value" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
                 <span>{{ label }}<span class="block text-xs text-muted-foreground">{{ about }}</span></span></label>
             </div>
+            <label v-if="config.chat_start === 'listed'" class="block space-y-1.5"><span class="text-sm font-medium">指定的人</span>
+              <textarea v-model="people" rows="3" :class="field" class="font-mono" placeholder="onebot:10001" @input="dirty = true" />
+              <span class="block text-xs text-muted-foreground">一行一个，写成「平台:账号」</span></label>
             <fieldset class="space-y-4 border-t pt-4 disabled:opacity-50" :disabled="config.chat_start === 'off'">
               <div role="group" aria-labelledby="ra-kinds" class="space-y-2">
                 <p id="ra-kinds" class="text-sm font-medium">能用哪些权限</p>
                 <div class="grid gap-2 sm:grid-cols-2">
                   <label v-for="[kind, label] in allowed" :key="kind" class="flex items-center gap-2 text-sm"><input type="checkbox" class="h-4 w-4 shrink-0" :checked="config.chat_kinds?.includes(kind)" @change="allow(kind, ($event.target as HTMLInputElement).checked)" />{{ label }}</label>
                 </div>
-                <p class="text-xs text-muted-foreground">这里没勾的，对方给了她也用不了；勾了的，还是要对方在自己电脑上同意。操作键盘鼠标要先能看屏幕，两项会一起勾</p>
+                <p class="text-xs text-muted-foreground">这里没勾的，对方给了她也用不了，正在跑的那一步要等它做完；勾了的，还是要对方在自己电脑上同意。操作键盘鼠标要先能看屏幕，两项会一起勾</p>
               </div>
               <label class="flex items-start gap-2 text-sm"><input v-model="config.owner_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
-                <span>只听发起的人<span class="block text-xs text-muted-foreground">关掉后，别的超管也能让她操作；普通群友一直不行</span></span></label>
+                <span>只听发起的人<span class="block text-xs text-muted-foreground">协助放在发起人和她的私聊里进行，群里看不到内容。关掉后，超管在群里发起的就留在群里，那里的超管都能指挥，群友也看得到结果</span></span></label>
               <label class="block space-y-1.5"><span class="text-sm font-medium">最长多少分钟</span>
                 <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
                 <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
@@ -57,11 +60,13 @@
           </section>
           <section :class="group" aria-labelledby="ra-feed">
             <h4 id="ra-feed" class="font-medium">给本机程序用的画面</h4>
-            <p class="text-xs text-muted-foreground">给同一台服务器上的 GameSight 之类的程序认图用。只有画面，不能操作；对方没给看屏幕权限就没有。</p>
+            <p class="text-xs text-muted-foreground">给同一台服务器上的 GameSight 之类的程序认图用。对方没给看屏幕权限就没有。</p>
             <label class="flex items-center gap-2 text-sm"><input v-model="config.feed_enabled" type="checkbox" class="h-4 w-4" @change="dirty = true" />允许本机程序取画面</label>
             <template v-if="config.feed_enabled">
               <label class="flex items-start gap-2 text-sm"><input v-model="config.feed_lan" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
-                <span>局域网里的电脑也能取<span class="block text-xs text-muted-foreground">只放行内网地址，公网来的和经过反向代理转发的仍然不行</span></span></label>
+                <span>局域网里的电脑也能取<span class="block text-xs text-muted-foreground">内网地址都放行，包括这台机器上的容器；经过反向代理转发的仍然不行</span></span></label>
+              <label class="flex items-start gap-2 text-sm"><input v-model="config.feed_control" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
+                <span>也能操作对方选中的一个窗口<span class="block text-xs text-muted-foreground">比如让 GameSight 帮对方玩游戏。照对方给的键盘鼠标权限来，对方一动鼠标就停手；多数游戏不许自动操作，对方的账号可能被处罚</span></span></label>
               <div class="space-y-1 text-sm"><p class="font-medium">服务地址</p>
                 <p class="text-xs text-muted-foreground">在同一台服务器上填 <code class="font-mono text-foreground">http://127.0.0.1:端口</code>，端口换成 Foxran 服务监听的那个，后面不带路径。不要填对外的网址，转发来的取不到画面</p></div>
               <div class="space-y-1.5 text-sm"><p class="font-medium">令牌</p>
@@ -87,7 +92,7 @@
             </div>
           </details>
           <div class="px-1 text-xs text-muted-foreground">
-            网页上新建的协助是隐私会话，聊天内容到时整个删掉。在聊天里发起的，查到的内容会和平常的聊天一样留在那个聊天的记录里，在群里发起时群友也可能看到她说的结果。不管哪种，操作记录和截图都留 30 天。
+            网页上新建的协助是隐私会话，聊天内容到时整个删掉。在聊天里发起的，查到的内容会和平常的聊天一样留在那个聊天的记录里。不管哪种，操作记录和截图都留 30 天。
           </div>
         </div>
       </form>
@@ -107,11 +112,12 @@ const button = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted
 const group = 'space-y-4 rounded-lg border p-4'
 const small = 'rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50'
 const field = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'anyone'; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; [limit: string]: string | number | boolean | string[] | undefined }
+type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; feed_control?: boolean; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; [limit: string]: string | number | boolean | string[] | undefined }
 const starts = [
   ['off', '不许', '她不能在聊天里发起，要到网页上新建。已经连着的不会断'],
   ['admin', '只有超管', '别人叫她发起，她会拒绝'],
-  ['anyone', '所有人', '谁都能让她连自己的电脑，配对码只私聊给本人'],
+  ['listed', '超管和指定的人', '在下面写上他们的账号'],
+  ['anyone', '所有人', '配对码只私聊给本人。程序分不清连的是谁的电脑：有人可能拿你的网址去连别人的，对方会看到是谁发起的'],
 ]
 const config = ref<Config | null>(null)
 const defaults = ref<Partial<Config>>({})
@@ -126,6 +132,10 @@ const busy = ref(false)
 const dirty = ref(false)
 const error = ref('')
 const shown = ref(false)
+const people = computed({
+  get: () => (config.value?.chat_people || []).join('\n'),
+  set: (text) => { if (config.value) config.value.chat_people = text.split('\n') },
+})
 const copied = ref('')
 const sure = ref(false)
 
@@ -152,7 +162,7 @@ async function run(work: Promise<{ data: any }>, failed: string) {
 }
 const load = () => run(host.api.get(API), '读不到设置，看看插件启用了没有')
 async function save() {
-  if (config.value && await run(host.api.post(API, { config: config.value }), '没存上，稍后再试')) host.ui.toast?.success('已保存')
+  if (config.value && await run(host.api.post(API, { config: { ...config.value, chat_people: (config.value.chat_people || []).map((one) => one.trim()).filter(Boolean) } }), '没存上，稍后再试')) host.ui.toast?.success('已保存')
 }
 /** 键鼠离不开看屏幕：勾键鼠带上看屏幕，去掉看屏幕也去掉键鼠。 */
 function allow(kind: string, on: boolean) {

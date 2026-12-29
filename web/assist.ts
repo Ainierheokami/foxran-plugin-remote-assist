@@ -18,7 +18,7 @@ export interface Assist {
 }
 
 /** 正在进行的实时画面：agent 在操控（control），或只是网页、本机程序在看（watch）。 */
-export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' }
+export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' | 'program' }
 
 /** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
 export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
