@@ -362,6 +362,13 @@ async def test_a_no_lasts_five_minutes(game, web, how):
     assert await again("control") == 202
 
 
+async def test_the_window_closing_is_not_a_no(game):
+    await game.play()
+    await game.client.say(t="bye", text="那个窗口关了", by="program")
+    await game.finished()
+    assert (await game.local("control", id=game.id, window=WINDOW["id"], title="再来")).status_code == 202
+
+
 async def test_a_no_to_watching_counts_too(game):
     await game.local("start", id=game.id)
     await until(game.ready)

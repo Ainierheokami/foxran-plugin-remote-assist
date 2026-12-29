@@ -545,20 +545,20 @@ def code_in(text):
 @pytest.mark.asyncio
 async def test_starting_in_a_group_never_shows_the_code_there(web, chats):
     done = await do(action="start", computer="王先生的电脑", session_ctx=chats.group)
-    assert done.success and "配对码：" not in done.data and "不是隐私会话" in done.data
+    assert done.success and "配对码：" not in done.data and "私聊里说" in done.data
     intro, told = chats.private.core.sender
     code = code_in(told)
     assert "https://help.example.com/api/remote-assist/download/start#" in told and "王先生的电脑" in intro
     assert chats.group.core.sender == [] and len(chats.group.core.log.messages) == 0
     assert code not in done.data and code.replace("-", "") not in done.data
     assert code not in str([message.content for message in chats.private.core.log.messages])  # 只发出去，不留在记录里
-    # 电脑主人是另一个人：拿着转来的码连上，之后在原来的群里接着做
+    # 电脑主人是另一个人：拿着转来的码连上，之后在他和她的私聊里接着做
     assert (await web.post(f"{C}/look", json={"code": code})).json()["operator"] == "Foxran 助手"
     auth = await join(web, code)
-    looked, _ = await asyncio.gather(do(action="query", name="system", session_ctx=chats.group), answer(web, auth, state="done", text="Windows 11"))
+    looked, _ = await asyncio.gather(do(action="query", name="system", session_ctx=chats.private), answer(web, auth, state="done", text="Windows 11"))
     assert looked.data == "Windows 11"
     assert not (await do(action="start", computer="另一台", session_ctx=chats.group)).success  # 连着时不能顶掉
-    assert (await do(action="end", session_ctx=chats.group)).success
+    assert (await do(action="end", session_ctx=chats.private)).success
     assert (await web.post(f"{C}/poll", json={}, headers=auth)).status_code == 410
 
 

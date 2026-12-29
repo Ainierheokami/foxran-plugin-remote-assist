@@ -661,10 +661,12 @@ class Live:
                     self._declined()
                     self._end("只让看，没让动键盘鼠标", refused=True)
         elif kind == "refused":
-            self._declined()
+            if message.get("by") != "program":  # 窗口关了、权限没开这些不是主人不愿意
+                self._declined()
             self._end(_words(message) or "没说原因", refused=True)
         elif kind == "bye":
-            self._declined()
+            if message.get("by") != "program":  # 窗口关了、权限没开这些不是主人不愿意
+                self._declined()
             self._end(_words(message) or "对方停止了操控")
         elif kind == "paused":
             self.paused = message["why"] if message.get("why") in list(PAUSED) else "button"
