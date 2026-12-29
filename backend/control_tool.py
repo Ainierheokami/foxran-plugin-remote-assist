@@ -30,7 +30,16 @@ logger = setup_logger(__name__)
 SHOWN_SIDE = 1536
 WAIT_SECONDS = 30
 _NAMES = {"move": "移动鼠标", "click": "点击", "down": "按住鼠标", "up": "松开鼠标", "drag": "拖动", "scroll": "滚动", "type": "打字", "key": "按键",
-          "wait": "等待", "until_change": "等画面变"}
+          "wait": "等待", "until_change": "等画面变", "front": "切换窗口", "minimize": "最小化窗口", "open": "打开程序"}
+# 每轮附给她的。人在电脑前等着，一轮要想十几秒，能省的都省
+GUIDE = (
+    "你正在实时操作别人的电脑，对方坐在旁边看着，越快越好：\n"
+    "- 计划写短：一句 <summary>，接着就是动作，不写长说明；<board> 先不用更新，全部做完再一次标完。<summary> 箭头后面写这一步要做什么，会原样显示在对方的屏幕上，"
+    "用对方看得懂的大白话，别写账号、聊天内容和跟这台电脑无关的事。\n"
+    "- 有把握的几步一次 act 连着做完，切窗口、最小化、打开程序也写在里面。做完会自动带回新画面，别再单独 look 或截图。\n"
+    "- 看清了就直接动手，别反复确认同一件事。"
+)
+FIRST_TOKEN_SECONDS, SAY_WITHIN_SECONDS = 45.0, 45.0
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,7 @@ class RemoteControlInput(ToolInputSchema):
     steps: Optional[List[Dict[str, Any]]] = Field(None, description=(
         "act 必填，按顺序做。click、move、scroll 的位置写 \"part\":编号（parts 列出来的，优先用），或者写 x、y。坐标是最近一张图里的像素：{\"do\":\"click\",\"x\",\"y\",\"button\":\"left\",\"count\":1}；{\"do\":\"move\",\"x\",\"y\"}；"
         "{\"do\":\"drag\",\"path\":[[x,y],…],\"ms\":500}；{\"do\":\"scroll\",\"x\",\"y\",\"dy\":-3} 负数往下；{\"do\":\"type\",\"text\"}；{\"do\":\"key\",\"keys\":[\"ctrl\",\"s\"]}；"
+        "{\"do\":\"front\",\"window\":\"窗口编号\"} 切到那个窗口，{\"do\":\"minimize\",\"window\":\"窗口编号\"} 最小化，编号用 windows 查；{\"do\":\"open\",\"app\":\"计算器\"} 打开开始菜单里的程序，只写名字，不能写路径；"
         "{\"do\":\"down\"}、{\"do\":\"up\"} 按住、松开；{\"do\":\"until_change\",\"rect\":[x,y,宽,高],\"ms\":3000} 等那块变了再往下，到时间没变就停在这步；{\"do\":\"wait\",\"ms\":300}。一次总共最多 30 秒。"))
     window: str = Field("", max_length=40, description="parts 可选：窗口编号，不写就是最前面的窗口。")
     device: str = Field("", max_length=60, description="能用的不止一台时写：用哪台，名字或编号。")
@@ -143,7 +153,8 @@ class RemoteControlTool(BaseTool):
     name: str = "remote_control"
     description: str = (
         "实时看着并用键盘鼠标操作正在接受远程协助的电脑（别人的电脑）。用 remote_computer 的查询或命令能办的先用它，非得点界面才用这个。"
-        "先 start，做完一定 stop。\n"
+        "先 start，做完一定 stop。对方的普通窗口、网页、软件都用这个，GameSight 只管游戏。\n"
+        "- 切窗口用 front、最小化用 minimize、打开程序用 open，和后面的点击、打字连在一次 act 里，别用 Alt+Tab 一个个试。\n"
         "- 一来一回要几秒，别一步一问：有把握的几步放进一次 act，中间用 until_change 等界面出来；做完会等画面停下再给你新图。\n"
         "- 图只在紧接着的那一轮能看到，要用的位置当场记下；说没变就不再附图，想再看用 look。没变多半是没点中，别原样再点。\n"
         "- 点按钮、填框先用 parts 列控件，再按编号 click：不用猜坐标，窗口挪了也点得准，也比看图省。读不到控件的程序（游戏、自己画界面的）才照图写坐标。\n"
@@ -245,15 +256,14 @@ class RemoteControlTool(BaseTool):
     async def _act(self, grant: shares.Grant, live: Live, steps: Any, title: str, ctx: Any) -> ToolResult:
         shown = _shown.get(live)
         realtime.check_steps(steps, *((shown.w, shown.h) if shown else (realtime.MAX_SIDE, realtime.MAX_SIDE)))
-        if realtime.by_part(steps):
+        if not realtime.placed(steps):
             shown, real = None, list(steps)  # 不看坐标，图旧不旧、换没换范围都不要紧
-        elif shown is None and any("x" in step or "path" in step or "rect" in step for step in steps):
+        elif shown is None:
             raise LiveError("还没看过画面，不能写坐标。先 look，或者用 parts 列控件按编号点。")
         else:
-            real = realtime.scale_steps(steps, shown.frame.w / shown.w, shown.frame.h / shown.h) if shown else list(steps)
+            real = realtime.scale_steps(steps, shown.frame.w / shown.w, shown.frame.h / shown.h)
         brief = _brief(real, live.names)
-        if title.strip():
-            live.status(title)
+        live.status(title.strip() or f"正在{_titles(real)}")
         started = time.monotonic()
         try:
             done = await live.act(real, shown.frame if shown else None if realtime.by_part(steps) else await live.latest())
@@ -276,6 +286,7 @@ class RemoteControlTool(BaseTool):
                 return self._no(text)
             return self._no(text + await self._picture(live, await live.latest(), ctx, again=True))
         frame, still = await live.settled()
+        live.status("做完了，正在看结果")
         return self._yes(f"{len(real)} 步都做了，用了 {spent}。" + ("" if still else "画面还在动。") + await self._picture(live, frame, ctx))
 
     async def _picture(self, live: Live, frame: Optional[Frame], ctx: Any, again: bool = False) -> str:
@@ -336,6 +347,34 @@ def _listing(screens: List[Dict[str, Any]], windows: List[Dict[str, Any]]) -> st
     if len(shown) > 40:
         lines.append(f"还有 {len(shown) - 40} 个窗口没列")
     return "\n".join(lines) or "对方没有报上屏幕和窗口。"
+
+
+def live_work(session_ctx: Any) -> Optional[Any]:
+    """宿主每轮来问：这个会话是不是正操控着谁的电脑（宿主的 ADR 0022）。"""
+    from app.tasks.core.live_work import LiveWork
+
+    live = realtime.of_session(str(getattr(session_ctx, "session_id", "") or ""))
+    return LiveWork(live.told, GUIDE, FIRST_TOKEN_SECONDS, SAY_WITHIN_SECONDS) if live is not None else None
+
+
+async def live_picture(grant: shares.Grant, view: Optional[Dict[str, Any]], session_ctx: Any) -> Optional[str]:
+    """remote_computer 要画面时，这个会话正操控着就从实时画面取：不用再截一张大图传过来。"""
+    live = realtime.of_session(grant.session_id)
+    if live is None or live.assist_id != grant.assist["id"] or live.state != "ready":
+        return None
+    tool = RemoteControlTool()
+    try:
+        if view is None:
+            frame, _ = await live.settled(timeout=2.5)
+            return await tool._picture(live, frame, session_ctx)
+        wanted = realtime.check_view(view)
+        if any(live.view.get(key) != value for key, value in wanted.items()) or (wanted["mode"] == "screen" and "screen" in live.view and "screen" not in wanted):
+            await live.set_view(wanted)
+        frame, _ = await live.settled(timeout=1.0)
+        return "正在实时操控，直接取了实时画面。" + await tool._picture(live, frame, session_ctx, again=True)
+    except LiveError as exc:
+        logger.info("[远程协助] 实时画面没取到：%s", exc)
+        return None
 
 
 register_tool_classes = [RemoteControlTool]

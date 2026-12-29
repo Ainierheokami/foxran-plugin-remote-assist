@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.logger import setup_logger
 
-from .backend import broker, config, guard, notify, place, store
+from .backend import broker, config, guard, notify, place, store, tools
 from .backend.api import CLIENT, DEBUG, DOWNLOAD, FEED, router
 from .backend.tools import TOOLS
 
@@ -21,7 +21,7 @@ _sweeping = None
 
 # 实时操控单独放在两个文件里，在就接上
 _HERE = Path(__file__).resolve().parent / "backend"
-live = feed = caller = None
+live = feed = caller = control_tool = None
 if (_HERE / "live.py").is_file():
     from .backend import caller, feed, live
 
@@ -30,6 +30,7 @@ if (_HERE / "control_tool.py").is_file():
     from .backend import control_tool
 
     register_tool_classes += control_tool.register_tool_classes
+    tools.live_picture = control_tool.live_picture
 
 
 async def _session_released(session_id: str) -> None:
@@ -62,13 +63,16 @@ async def enable() -> None:
     from app.mcp.call_meta import register_call_meta
     from app.projects.environments import register_place
     from app.runtime.session_resources import register_release_hook
+    from app.tasks.core.live_work import register_live_work
 
     global _sweeping
     guard.start()  # 最先：没拦上就不要启用
     if live is not None:
         broker.live_for, broker.end_live = live.live_for, feed.end_for
-        broker.drop_live = feed.drop
+        broker.drop_live, broker.say_doing = feed.drop, live.doing
         register_call_meta(caller.meta, owner=OWNER)
+    if control_tool is not None:
+        register_live_work(control_tool.live_work, owner=OWNER)
     register_public_webhook(CLIENT, owner=OWNER)
     await asyncio.to_thread(config.ensure_token)
     register_public_webhook(FEED, owner=OWNER)  # 只放 POST、只放下面一段；每个入口自己验令牌
@@ -91,9 +95,11 @@ async def disable() -> None:
     from app.mcp.call_meta import unregister_call_meta
     from app.projects import environments
     from app.runtime.session_resources import unregister_release_hook
+    from app.tasks.core.live_work import unregister_live_work
 
     global _sweeping
-    for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, unregister_call_meta, debug_tokens.unregister_debug_routes, unregister_release_hook):
+    for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, unregister_call_meta, debug_tokens.unregister_debug_routes, unregister_release_hook,
+                       unregister_live_work):
         unregister(OWNER)
     if _sweeping is not None:
         _sweeping.cancel()

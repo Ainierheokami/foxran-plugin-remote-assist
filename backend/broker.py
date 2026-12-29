@@ -60,6 +60,8 @@ _TITLES = {"list_dir": "查看文件夹", "read_file": "读取文件", "screensh
 live_for: Callable[[str], Optional[Dict[str, Any]]] = lambda assist_id: None
 # 协助结束时叫实时操控一起停：(assist_id, reason)
 end_live: Callable[[str, str], None] = lambda assist_id, reason: None
+# 开始做一件事，实时操控开着时显示在对方的状态条上：(assist_id, 做什么)
+say_doing: Callable[[str, str], None] = lambda assist_id, text: None
 # 分享收回（gone）或改成只能看时，叫停靠它开的实时操控：(assist_id, share_id, gone, reason)
 drop_live: Callable[[str, int, bool, str], None] = lambda assist_id, share_id, gone, reason: None
 
@@ -206,6 +208,7 @@ async def _ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], title: s
         if why := await asyncio.to_thread(by.lost, kind in CHANGES):  # 刚交出去就收回了
             await _call_off(op_id, by, why)
     wake(assist["id"])
+    say_doing(assist["id"], title)
     logger.info("[远程协助] %s：%s（%s）", assist["id"], title[:80], kind)
     permission = KINDS[kind][1]
     asks = kind == "request" or (permission is not None and allow(assist["id"])[permission] != "always")

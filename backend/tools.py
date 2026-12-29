@@ -17,6 +17,11 @@ from . import broker, chat, config, guard, rules, shares, store
 _SAID = {"refused": "对方没有同意这一步。别换个说法再要一次，先问问用户怎么办", "cancelled": "这一步被取消了", "failed": "没做成"}
 
 
+async def live_picture(grant: Any, view: Optional[Dict[str, Any]], session_ctx: Any) -> Optional[str]:
+    """实时操控开着时直接从那边取画面，返回说明；没在操控返回 None。view 是 None 时要做完以后的样子。control_tool.py 在的话由它顶替。"""
+    return None
+
+
 class RemoteComputerInput(ToolInputSchema):
     action: Literal["start", "end", "query", "list_dir", "read_file", "screenshot", "windows", "run", "write_file", "request", "history", "share", "unshare"] = Field(
         ..., description="start 发起一次协助；end 结束；query 查一项现成的信息；list_dir、read_file 看文件；screenshot 截屏；windows 列出屏幕和开着的窗口；"
@@ -49,6 +54,7 @@ class RemoteComputerTool(BaseTool):
     name: str = "remote_computer"
     description: str = (
         "帮别人远程看电脑、修电脑：发起一次远程协助，然后查看和操作对方的电脑（别人的电脑，不是宿主机，也不是沙盒）。"
+        "有人说要远程、要你看看或弄一下他的电脑，都从这里的 start 开始；要动鼠标键盘的，连上后用 remote_control。GameSight 的远程工具只用来打已经连上的电脑里的游戏，发起不了协助。"
         "还没连着时用 start 发起，下载链接和配对码会交给发起人转给电脑主人，对方打开程序点同意后会叫醒你，不用守着或反复查。"
         "谁能发起由设置定，不行时会说原因，照着告诉他。群里发起的一般搬到发起人的私聊里做，查到的内容别说到群里。"
         "先用 query、read_file 查清楚再动手；会改动对方电脑的，一次只做一件，写清原因和影响。能做什么由对方在自己电脑上定，没给的用 request 去请，对方不同意就算了。"
@@ -119,6 +125,10 @@ class RemoteComputerTool(BaseTool):
         try:
             if action in broker.CHANGES and not title.strip():
                 raise ValueError("要写 title：对方会先看到它")
+            if action == "screenshot":
+                broker.check(assist, action, args, reason)
+                if (seen := await live_picture(grant, args, session_ctx)) is not None:
+                    return ToolResult(self.name, True, seen)
             done = await broker.ask(assist, action, args, title=title, reason=reason, impact=impact, by=grant)
         except ValueError as exc:
             return ToolResult(self.name, False, error=str(exc))
@@ -127,7 +137,10 @@ class RemoteComputerTool(BaseTool):
         if action == "request":
             return ToolResult(self.name, True, f"对方选好了。现在的权限——{broker.usable_text(assist, json.loads(done['text']))}。")
         if not done["image"]:
-            return ToolResult(self.name, True, done["text"] or "（做完了，没有输出）")
+            text = done["text"] or "（做完了，没有输出）"
+            if action == "run" and (seen := await live_picture(grant, None, session_ctx)):
+                text += f"\n\n{seen}"
+            return ToolResult(self.name, True, text)
         return await self._picture(assist["id"], done, session_ctx)
 
     async def _picture(self, assist_id: str, done: Any, session_ctx: Any) -> ToolResult:

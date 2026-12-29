@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import secrets
 import time
 import uuid
@@ -40,6 +41,8 @@ QUIET_SECONDS = 20.0  # 开始后每秒至少有一个画面头，这么久没�
 LOST_SECONDS = 60.0  # 断线后等它连回来
 IDLE_SECONDS = 600.0  # 这么久没人看也没人动，就别再占着对方的屏幕
 WATCH_SECONDS = 3.0
+THINK_TICK_SECONDS = 2.0
+STATUS_CHARS = 40  # 状态条上放得下这么多
 
 MAX_FRAME = 4_000_000
 MAX_HEADER = 4_096
@@ -141,7 +144,9 @@ _STEPS = {
     "down": (set(), {"button"}), "up": (set(), {"button"}), "drag": ({"path"}, {"ms", "button"}),
     "scroll": (set(), {"x", "y", "part", "dx", "dy"}), "type": ({"text"}, {"cps"}), "key": ({"keys"}, {"ms"}),
     "wait": ({"ms"}, set()), "until_change": ({"rect"}, {"ms"}),
+    "front": ({"window"}, set()), "minimize": ({"window"}, set()), "open": ({"app"}, set()),
 }
+_DESK_STEPS = ("front", "minimize", "open")  # 3.2 起的客户端才会
 _STEP_RANGES = {"ms": (0, MAX_ACT_MS), "count": (1, 3), "cps": (1, 500), "dx": (-100, 100), "dy": (-100, 100)}
 _FORBIDDEN = ({"win", "l"}, {"ctrl", "alt", "del"}, {"ctrl", "alt", "delete"})
 
@@ -201,6 +206,10 @@ def _bad_step(step: Any, w: int, h: int, program: bool = False) -> str:
             return "keys 是按键名的列表，如 [\"ctrl\", \"s\"]"
         if {key.lower() for key in keys} in _FORBIDDEN:
             return "锁屏和 Ctrl+Alt+Del 不能替对方按"
+    if do in ("front", "minimize") and not (isinstance(step["window"], str) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", step["window"])):
+        return "window 是 windows 列出来的窗口编号，如 0x50a2"
+    if do == "open" and not (isinstance(step["app"], str) and 0 < len(step["app"].strip()) <= 100 and "\\" not in step["app"]):
+        return "app 只写开始菜单里的程序名，不能写路径；已经开着的用 front 切过去"
     if do == "until_change" and not _rect(step["rect"]):
         return "rect 是图里的 [x, y, 宽, 高]"
     points = step.get("path", [])
@@ -220,7 +229,7 @@ def _bad_step(step: Any, w: int, h: int, program: bool = False) -> str:
 def _step_ms(step: Dict[str, Any]) -> float:
     if step["do"] == "type":
         return len(step["text"]) * 1000 / step.get("cps", 25)
-    return step.get("ms", {"move": 300, "drag": 500, "until_change": 3000, "key": 40, "turn": 0}.get(step["do"], 50))
+    return step.get("ms", {"move": 300, "drag": 500, "until_change": 3000, "key": 40, "turn": 0, "front": 500, "minimize": 300, "open": 6000}.get(step["do"], 50))
 
 
 def check_steps(steps: Any, w: int, h: int, program: bool = False) -> float:
@@ -326,7 +335,9 @@ class Live:
         self._replies: Dict[str, "asyncio.Future[Dict[str, Any]]"] = {}
         self._turn = asyncio.Lock()
         self._used = self._lost_at = time.monotonic()
+        self._thinking_since: Optional[float] = None
         self._watcher = asyncio.create_task(self._watch())
+        self._counter = asyncio.create_task(self._count())
 
     # -- 给上层用的 --
 
@@ -402,11 +413,13 @@ class Live:
             raise LiveError(self.no_control or "这一场对方只让看，没让动键盘鼠标")
         if self.paused:
             raise LiveError(PAUSED[self.paused])
+        if self.purpose != "program" and "windows" not in self.can and any(isinstance(step, dict) and step.get("do") in _DESK_STEPS for step in steps):
+            raise LiveError("对方的程序版本旧，还不会 front、minimize、open。用 remote_computer 的 run，或者按键、点任务栏来做；要用的话请对方重新下载最新的程序")
         now = time.monotonic()
         program = self.purpose == "program"
         if on is None:
             spent, number = check_steps(steps, *((MAX_SIDE, MAX_SIDE) if program else (0, 0)), program), 0
-            if placed(steps) if program else not by_part(steps):
+            if placed(steps):
                 raise LiveError("写了坐标就要写 on：是哪张图上的" if program else "还没看过画面，不能写坐标，先 look")
         else:
             if not self.same_view(on):
@@ -486,9 +499,32 @@ class Live:
 
     def status(self, text: str) -> None:
         """对方状态条上的一句话。"""
+        self._thinking_since = None
+        self._show_status(text)
+
+    def _show_status(self, text: str) -> None:
         self.doing = " ".join(text.split())[:80]
         if self._link is not None and self.state == "ready":
-            self._link.send(t="status", text=" ".join(text.split())[:40])
+            shown = self.doing if len(self.doing) <= STATUS_CHARS else self.doing[:STATUS_CHARS - 1] + "…"
+            self._link.send(t="status", text=shown)
+
+    def told(self, stage: str, text: str) -> None:
+        """宿主说她到哪一步了（app/tasks/core/live_work.py）。"""
+        if stage == "thinking":
+            if self._thinking_since is None:  # 重写一次接着算，别又从 0 数
+                self._thinking_since = time.monotonic()
+                self._show_status("正在想下一步")
+        elif stage == "plan" and text:
+            self.status(text.rpartition("→")[2].strip() or text)  # 箭头前面是对方想要什么，后面才是要做什么
+        elif stage == "waiting":
+            self.status("这一步做完了，在聊天里等回话")
+
+    async def _count(self) -> None:
+        """想的时候隔两秒报一次想了多久，看得出没卡住。"""
+        while True:
+            await asyncio.sleep(THINK_TICK_SECONDS)
+            if self._thinking_since is not None:
+                self._show_status(f"正在想下一步（{time.monotonic() - self._thinking_since:.0f} 秒）")
 
     def stop(self, reason: str = "做完了") -> None:
         self._end(reason)
@@ -577,6 +613,7 @@ class Live:
         self.recent.clear()
         if self._watcher is not asyncio.current_task():
             self._watcher.cancel()
+        self._counter.cancel()
         self._ring()
         logger.info("[远程协助] %s 实时操控结束：%s", self.assist_id, reason)
 
@@ -776,6 +813,19 @@ _greeting: Dict["asyncio.Task[Optional[Live]]", str] = {}  # 正在核对的连�
 def current(assist_id: str) -> Optional[Live]:
     """正在进行的那一场。"""
     return _lives.get(assist_id)
+
+
+def of_session(session_id: str) -> Optional[Live]:
+    """她在这个会话里正操控着的那一场。"""
+    return next((live for live in _lives.values() if live.purpose == "control" and live.by is not None and live.by.session_id == session_id
+                 and live.state in ("ready", "lost")), None)
+
+
+def doing(assist_id: str, text: str) -> None:
+    """操控着的时候又跑了命令、看了文件：状态条上也说一声。"""
+    live = _lives.get(assist_id)
+    if live is not None and live.purpose == "control":
+        live.status(text)
 
 
 def showing(assist_id: str) -> Optional[Dict[str, Any]]:

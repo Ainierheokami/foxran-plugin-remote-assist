@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
 from app.logger import setup_logger
 
@@ -68,7 +68,8 @@ async def _identity(assist: Dict[str, Any], session: Any) -> tuple[str, str]:
     return EVENT, "System"
 
 
-async def _wake(assist: Dict[str, Any], text: str) -> None:
+async def _wake(assist: Dict[str, Any], text: str, recheck: Optional[Callable[[], Awaitable[Optional[str]]]] = None) -> None:
+    """recheck：她正忙时要排队，轮到时再问一次现在该说什么，不用说了返回空。"""
     from app.conversation.replay_id import is_replay_session
     from app.tasks.core.execution_guard import new_execution_state
     from app.tasks.core.wake import deliver_system_event, platform_of_session, revive_session
@@ -87,7 +88,7 @@ async def _wake(assist: Dict[str, Any], text: str) -> None:
         # 会话里留着的是最后说话的人，群里可能是别的群友：全换成发起人的，人物让宿主按账号重新认
         "current_user_id": user_id, "current_user_name": name, "current_person_id": None,
         "current_task_message_ids": [], "_execution_guard": new_execution_state(),
-    })
+    }, recheck=recheck)
     logger.info("[远程协助] %s 已叫醒会话", assist["id"])
 
 
@@ -105,16 +106,30 @@ def _later(work: Any) -> None:
 
 async def _tell_joined(assist_id: str) -> None:
     assist = await asyncio.to_thread(store.get, assist_id)
+
+    async def still() -> Optional[str]:
+        """已经断了，或者她已经动手做过事，就不用再说连上了。"""
+        now = await asyncio.to_thread(store.get, assist_id)
+        if now is None or now["state"] != "connected" or await asyncio.to_thread(store.ops, assist_id):
+            return None
+        return await asyncio.to_thread(_joined_text, now)
+
     if assist is not None and assist["state"] == "connected":
-        await _wake(assist, await asyncio.to_thread(_joined_text, assist))
+        await _wake(assist, await asyncio.to_thread(_joined_text, assist), still)
 
 
 async def _tell_dropped(assist_id: str, what: str, seen: float, quiet: float = QUIET_SECONDS) -> None:
     if not await asyncio.to_thread(store.claim_drop, assist_id, seen, quiet):
         return
     assist = await asyncio.to_thread(store.get, assist_id)
+
+    async def still() -> Optional[str]:
+        """又自己连回来了就不用说断了。"""
+        now = await asyncio.to_thread(store.get, assist_id)
+        return None if now is None or broker.online(now) else await asyncio.to_thread(_dropped_text, now, what)
+
     if assist is not None:
-        await _wake(assist, await asyncio.to_thread(_dropped_text, assist, what))
+        await _wake(assist, await asyncio.to_thread(_dropped_text, assist, what), still)
 
 
 def joined(assist_id: str) -> None:

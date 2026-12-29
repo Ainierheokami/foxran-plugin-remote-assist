@@ -261,3 +261,28 @@ async def test_who_started_it_is_not_shown(web, group):
     assert not {"starter", "dropped_at", "timed_out"} & set((await web.get(f"{URL}/{assist['id']}")).json())
     assert store.starter(assist["id"])["user_id"] == "42"
     assert place.describe(assist)
+
+
+@pytest.mark.asyncio
+async def test_queued_news_is_checked_again_before_she_hears_it(web, monkeypatch):
+    """12-29：她忙着操作，断开以后才轮到“连上了”。"""
+    kept = []
+
+    async def fake_wake(assist, text, recheck=None):
+        kept.append(recheck)
+
+    monkeypatch.setattr(notify, "_wake", fake_wake)
+    made, auth = await connect(web)
+    await told(web)
+    assert "连上了" in await kept[-1]()
+    store.add_op(made["id"], "query", {"name": "system"}, "查看系统信息", "", "", "")
+    assert await kept[-1]() is None  # 她已经在做了
+
+    made, auth = await connect(web)
+    await told(web)
+    joined = kept[-1]
+    await notify._tell_dropped(made["id"], "没有回应", time.time())
+    assert await kept[-1]() is None  # 又连回来了
+    await web.post(f"{C}/leave", json={}, headers=auth)
+    await told(web)
+    assert await joined() is None and "断了" in await kept[-1]()

@@ -232,7 +232,7 @@ async def test_normal_loop(stage):
     live.status("字" * 60)
     live.stop("做完了")
     await until(lambda: stage.client.said[-1]["t"] == "stop")
-    assert next(m for m in stage.client.said if m["t"] == "status")["text"] == "字" * 40
+    assert next(m for m in stage.client.said if m["t"] == "status")["text"] == "字" * 39 + "…"
     assert live.frame is None and stage.live.current(stage.assist["id"]) is None
 
 
@@ -663,3 +663,76 @@ async def test_a_helper_gets_the_picture_instead_of_her(stage, use):
     kit = sys.modules[f"{NAME}.backend.place"].helper_kit(ctx.session_id)
     assert kit.tools == ["remote_computer", "remote_control"] and {"start", "end", "request", "share", "unshare"} == set(kit.kept["remote_computer"])
     assert sys.modules[f"{NAME}.backend.place"].helper_kit("别的会话") is None
+
+
+async def test_the_status_bar_says_what_she_is_up_to(stage, use, monkeypatch):
+    """想的时候数秒，想好了说打算，做的时候说在做什么；箭头前面那半句不给对方看。"""
+    monkeypatch.setattr(stage.live, "THINK_TICK_SECONDS", 0.05)
+    says = lambda: [one["text"] for one in stage.client.said if one["t"] == "status"]
+    assert stage.tool.live_work(use.ctx) is None
+    assert (await use("start", title="设默认打印机")).success
+    work = stage.tool.live_work(use.ctx)
+    assert work.first_token_seconds == 45 and "summary" in work.guidance
+    assert stage.tool.live_work(SimpleNamespace(session_id="别的")) is None
+
+    work.tell("thinking", "")
+    await until(lambda: any("（0 秒）" in text for text in says()))
+    work.tell("plan", "王先生要把打印机设成默认 → 点「设为默认」")
+    await until(lambda: says()[-1] == "点「设为默认」")
+    count = len(says())
+    await asyncio.sleep(0.2)
+    assert len(says()) == count  # 想好了就不再数
+    assert (await use("act", steps=[{"do": "wait", "ms": 10}])).success
+    await until(lambda: says()[-1].startswith("做完了"))
+    assert "正在等待" in says()
+    work.tell("plan", "长" * 60)
+    work.tell("waiting", "")
+    await until(lambda: "等回话" in says()[-1])
+    assert max(map(len, says())) <= 40
+    stage.broker.say_doing(stage.assist["id"], "没接上也不出错")
+
+
+async def test_keys_do_not_need_a_recent_picture(stage, use, monkeypatch):
+    """12-29：只按一个 Esc 也被说成图太旧。"""
+    assert (await use("start", title="关菜单")).success
+    monkeypatch.setattr(stage.live, "FRAME_MEMORY_SECONDS", 0.3)
+    stage.client.speed = 200
+    await asyncio.sleep(0.6)
+    assert (await use("act", steps=[{"do": "key", "keys": ["esc"]}])).success
+    await asyncio.sleep(0.6)
+    assert "太旧" in (await use("act", steps=[{"do": "click", "x": 5, "y": 5}])).error
+
+
+async def test_switching_windows_needs_a_new_client(stage, use):
+    steps = [{"do": "open", "app": "计算器"}, {"do": "front", "window": "0x50a2"}, {"do": "minimize", "window": "0x60"}, {"do": "type", "text": "1"}]
+    assert (await use("start", title="切窗口")).success
+    assert "重新下载" in (await use("act", steps=steps)).error
+    stage.live.current(stage.assist["id"]).can.append("windows")
+    assert (await use("act", steps=steps)).success
+    sent = [one for one in stage.client.said if one["t"] == "act"][-1]
+    assert sent["steps"] == steps
+    for bad in ({"do": "front", "window": "计算器"}, {"do": "front"}, {"do": "open", "app": " "}):
+        assert "第 1 步不对" in (await use("act", steps=[bad])).error
+
+
+async def test_pictures_come_from_the_live_view_while_it_is_on(stage, use, monkeypatch):
+    tools = sys.modules[f"{NAME}.backend.tools"]
+    monkeypatch.setattr(tools, "live_picture", stage.tool.live_picture)
+    did = []
+
+    async def fake_ask(assist, kind, args, **more):
+        did.append(kind)
+        return {"state": "done", "text": "ok", "image": ""}
+
+    monkeypatch.setattr(stage.broker, "ask", fake_ask)
+    computer = lambda **kwargs: tools.RemoteComputerTool().execute(session_ctx=use.ctx, **kwargs)
+    ran = await computer(action="run", command="dir", title="看看", reason="x")
+    assert ran.data.endswith("ok") and len(use.seen) == 0
+    assert (await use("start", title="试一下", view={"mode": "window", "window": "0x50a2"})).success
+    shots = len(use.seen)
+    got = await computer(action="screenshot")
+    assert got.success and "实时画面" in got.data and len(use.seen) == shots + 1 and did == ["run"]
+    assert stage.live.current(stage.assist["id"]).view["mode"] == "screen"
+    stage.client.box = [100.0, 100.0]
+    ran = await computer(action="run", command="dir", title="看看", reason="x")
+    assert ran.data.startswith("ok") and "图附在下面" in ran.data and len(use.seen) == shots + 2

@@ -129,7 +129,7 @@ def web(plugin, tmp_path, monkeypatch):
     monkeypatch.setattr(notify, "_since", 0.0)
     made, woken = [], []
 
-    async def fake_wake(assist, text):
+    async def fake_wake(assist, text, recheck=None):
         woken.append((assist["session_id"], text))
 
     monkeypatch.setattr(notify, "_wake", fake_wake)
