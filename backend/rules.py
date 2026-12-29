@@ -40,6 +40,7 @@ class Turn:
     name: str = ""
     subagent: bool = False
     replay: bool = False
+    remote_only: bool = False  # 防护中没问超管就放行的：不管是谁，都碰不到这台服务器
 
     def may(self, good: Callable[[str], bool]) -> bool:
         """这一轮算不算他们的：在回应的人都行，或者最后说话的那个也在里面、他行。只是插了一句话的不算。"""
@@ -130,7 +131,7 @@ def is_owner(assist: Dict[str, Any], turn: Turn) -> bool:
 def local(turn: Turn) -> bool:
     """能不能用这台服务器上的 GameSight。那也是一台设备，主人是超管。"""
     settings = config.load_config()
-    if turn.replay:
+    if turn.replay or turn.remote_only:
         return False
     if turn.platform == "webui" or settings.local_use == "anyone":
         return True
