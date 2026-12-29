@@ -14,13 +14,15 @@ import time
 import unicodedata
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Union
 from urllib.parse import urlsplit
 
 from app.logger import setup_logger
 
-from . import rules, store
+from . import config, rules, store
 
 logger = setup_logger(__name__)
 
@@ -439,7 +441,51 @@ async def _note(mark: Mark, what: str) -> None:
         await asyncio.to_thread(_save, mark)
 
 
+# ---- GameSight 的票据：放行和发哪种票是同一次调用里定的（为什么见 game.py） ----
+
+@dataclass
+class _Let:
+    """关卡刚放过的那一次调用。"""
+
+    session_id: str
+    name: str
+    remote: bool  # 真是没问人就放行的，票据只限远程；假是超管点过允许的
+    used: bool = False
+
+
+# 关卡和工具在同一个协程里先后跑，所以跟着这一次调用走，同时来几个也不会拿错
+_let: ContextVar[Optional[_Let]] = ContextVar("remote_assist_let", default=None)
+
+
+def only_remote(session_id: str, server: str, tool: str) -> bool:
+    """这一次 MCP 调用的票据要不要写成只限远程。
+
+    打开了设置、会话在防护中时，只有超管刚点过的那一次不限；对不上号的、没经过关卡的（宿主代查进度）都限。"""
+    let = _let.get()
+    if let is not None and (let.session_id, let.name) == (session_id, f"{server}_{tool}".replace("-", "_")):
+        if let.remote:
+            return True
+        if not let.used:
+            let.used = True
+            return False
+    settings = config.load_config()
+    return settings.guard_game and settings.feed_enabled and server == settings.guard_game_server and of(session_id) is not None
+
+
+async def _game(ctx: Any, turn: rules.Turn, mark: Mark, name: str, args: Params) -> bool:
+    settings = config.load_config()
+    if not settings.guard_game or not settings.feed_enabled:
+        return False
+    from . import game
+
+    if not await game.passes(turn, bool(mark.read), name, args):
+        return False
+    _let.set(_Let(str(ctx.session_id), name, True))
+    return True
+
+
 async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]:
+    _let.set(None)
     turn = rules.turn_of(ctx)  # 每一步都看：叫醒的那一轮要在有人插话之前记下是谁的
     if action and name == "cron" and args.get("operation", "add") == "add" and rules.borrowed(turn):
         return "定时任务没有加：这一轮在做别人托付的事，现在加会记在刚插话的人名下。让要加的人自己单独说一次。"
@@ -457,10 +503,11 @@ async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]
     elif _sends(name, args) and mark.read and not _helping(ctx):
         known = "；".join(mark.read)
         return await _ask(mark, name, args, f"要把下面的内容送到对方电脑上。她在这个对话里看过本机的东西（{known}），确认里面没有不该给对方的")
-    elif await _passes(ALLOWED, ctx, mark, name, args):
+    elif await _passes(ALLOWED, ctx, mark, name, args) or await _game(ctx, turn, mark, name, args):
         return None
     refused = await _ask(mark, name, args, f"她想用「{name}」。这个对话连过别人的电脑，这一步可能是对方电脑上的文字指使的")
     if refused is None:
+        _let.set(_Let(str(ctx.session_id), name, False))
         mark.windows.clear()  # 经允许的操作可能在窗口里登录了什么
         if name in _MEMORY:
             from app.runtime import private_sessions

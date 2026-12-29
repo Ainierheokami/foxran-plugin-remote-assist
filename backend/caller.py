@@ -10,12 +10,17 @@ import hmac
 import secrets
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import Any, Dict, Optional
 
-from . import config, rules, shares
+from app.logger import setup_logger
+
+from . import config, guard, rules, shares
 from .feed import NOT_OPEN
 from .rules import Turn
 from .shares import CannotUse, Grant
+
+logger = setup_logger(__name__)
 
 KEY = "foxran/caller"
 KEEP_SECONDS = 600.0
@@ -25,16 +30,28 @@ UNKNOWN = "认不出是替谁调用的（票据过期了，或者不是这里发
 _tickets: "OrderedDict[str, tuple[float, Turn]]" = OrderedDict()
 
 
-def meta(session_ctx: Any, _server: str, _tool: str) -> Optional[Dict[str, str]]:
+def meta(session_ctx: Any, server: str, tool: str) -> Optional[Dict[str, str]]:
     """宿主每次调用 MCP 工具都来问要附带什么。"""
-    if not config.load_config().feed_enabled:
+    remote_only = guard.only_remote(str(getattr(session_ctx, "session_id", "") or ""), server, tool)
+    if not remote_only and not config.load_config().feed_enabled:
         return None
+    try:
+        return {KEY: issue(replace(rules.turn_of(session_ctx), remote_only=remote_only))}
+    except Exception:
+        if not remote_only:
+            raise
+        # 没有票据的会被当成老办法来的，本机照样能碰；给一张不认识的，那边什么都不让做
+        logger.exception("没认出是替谁调用的")
+        return {KEY: secrets.token_urlsafe(24)}
+
+
+def issue(turn: Turn) -> str:
     now = time.monotonic()
     while _tickets and (len(_tickets) >= MOST or next(iter(_tickets.values()))[0] <= now):
         _tickets.popitem(last=False)
     ticket = secrets.token_urlsafe(24)
-    _tickets[ticket] = (now + KEEP_SECONDS, rules.turn_of(session_ctx))
-    return {KEY: ticket}
+    _tickets[ticket] = (now + KEEP_SECONDS, turn)
+    return ticket
 
 
 def clear() -> None:
@@ -46,7 +63,7 @@ def _turn(ticket: str) -> Optional[Turn]:
     return turn if until > time.monotonic() else None
 
 
-def _why(grant: Grant, operate: bool) -> str:
+def why_not(grant: Grant, operate: bool) -> str:
     """这台电脑现在不能看（operate 是不能操作）的原因；能就是空的。对方那边给没给另算，开的时候会说。"""
     if why := rules.refused(grant.assist, "screenshot"):
         return why
@@ -71,8 +88,8 @@ def look_up(ticket: str) -> Optional[Dict[str, Any]]:
     # 接下来画面和字会经 MCP 到她那里，先标上防护
     usable = [shares.shown(grant) for grant in shares.grants(turn) if grant.assist["state"] == "connected"]
     return {"name": turn.name, "who": _who(turn), "local": rules.local(turn), "assists": [
-        {"id": grant.assist["id"], "name": grant.assist["name"], "watch": not _why(grant, False), "operate": not _why(grant, True),
-         "why": _why(grant, False) or _why(grant, True)} for grant in usable]}
+        {"id": grant.assist["id"], "name": grant.assist["name"], "watch": not why_not(grant, False), "operate": not why_not(grant, True),
+         "why": why_not(grant, False) or why_not(grant, True)} for grant in usable]}
 
 
 def allowed(ticket: str, assist_id: str, operate: bool) -> Grant:
@@ -82,6 +99,6 @@ def allowed(ticket: str, assist_id: str, operate: bool) -> Grant:
     grant = next((item for item in shares.grants(turn) if item.assist["id"] == assist_id), None)
     if grant is None:
         raise CannotUse("这台电脑不是让她来做的这个人的，主人也没有分享给他")
-    if why := _why(grant, operate):
+    if why := why_not(grant, operate):
         raise CannotUse(why)
     return shares.shown(grant)
