@@ -24,7 +24,7 @@ from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, Upd
 from app.conversation.store import get_history_store
 from app.logger import setup_logger
 
-from . import broker, config, guard, limits, live, notify, program, seal, store
+from . import broker, config, feed, guard, limits, live, notify, program, seal, store
 
 logger = setup_logger(__name__)
 
@@ -47,6 +47,7 @@ class _Says(APIRoute):
 router = APIRouter(tags=["远程协助"])
 client = APIRouter(route_class=_Says)
 CLIENT = "/remote-assist/client"
+FEED = "/remote-assist/feed"
 DOWNLOAD = "/api/remote-assist/download"
 DEBUG = "/api/debug/assists"
 # 请求体最大多少字节、最久收多少秒。没报身份的只收得下一个配对码和电脑信息；截图大、对方上传可能慢，给到客户端自己的超时
@@ -67,7 +68,8 @@ TOO_MANY = "同时进行的协助太多了。先到网页「远程协助」结�
 
 def _shown(assist: Dict[str, Any]) -> Dict[str, Any]:
     allow = broker.allow(assist["id"]) if broker.online(assist) else None  # 没连着时说不准对方给了什么
-    return {**assist, "allow": allow, "online": broker.online(assist), "live": live.showing(assist["id"])}
+    return {**assist, "allow": allow, "online": broker.online(assist), "live": live.showing(assist["id"]),
+            "watch_error": feed.error(assist["id"]) if assist["state"] == "connected" else ""}
 
 
 def _found(assist_id: str) -> Dict[str, Any]:
@@ -211,6 +213,7 @@ def assist_image(assist_id: str, op_id: str, _: bool = Depends(require_auth)):
 # ---- 旁观 ----
 
 WATCH_SECONDS = 8.0
+_PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
 @router.get("/api/v1/remote-assist/{assist_id}/live/frame")
@@ -219,17 +222,37 @@ async def watch_live(assist_id: str, after: int = 0, _: bool = Depends(require_a
     now = live.current(assist_id)
     if now is None:
         raise HTTPException(status_code=404, detail="现在没有在实时操控")
+    feed.seen(assist_id, feed.PAGE)
     try:
         frame = await now.watch(after, WATCH_SECONDS)
     except live.LiveError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        if live.current(assist_id) is None:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        frame = None  # 换成了新的一场，下次来就是它的
+    headers = dict(_PRIVATE)
     if frame is None:
         return Response(status_code=204, headers=headers)
-    headers["X-Frame"] = str(frame.pic)
+    headers["X-Frame"] = str(now.picture(frame))
     if frame.cursor:
         headers["X-Cursor"] = f"{frame.cursor[0] / frame.w:.4f},{frame.cursor[1] / frame.h:.4f}"
     return Response(frame.jpeg, media_type="image/jpeg", headers=headers)
+
+
+@router.post("/api/v1/remote-assist/{assist_id}/live/watch")
+async def want_live(assist_id: str, _: bool = Depends(require_auth)):
+    """网页要看画面。没有场次就在后台开一场只看的，不等对方同意；没开起来的原因在 watch_error 里。"""
+    assist = await asyncio.to_thread(_found, assist_id)
+    try:
+        await feed.want(assist, feed.PAGE)
+    except live.LiveError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"live": live.showing(assist_id)}
+
+
+@router.delete("/api/v1/remote-assist/{assist_id}/live/watch")
+async def leave_live(assist_id: str, _: bool = Depends(require_auth)):
+    feed.leave(assist_id, feed.PAGE)
+    return {"ok": True}
 
 
 @router.post("/api/v1/remote-assist/{assist_id}/live/stop")
@@ -238,7 +261,10 @@ async def stop_live(assist_id: str, _: bool = Depends(require_auth)):
     now = live.current(assist_id)
     if now is None:
         raise HTTPException(status_code=404, detail="现在没有在实时操控")
-    now.stop("协助人在网页上叫停了，先问清楚再决定要不要接着做")
+    if now.purpose == "watch":
+        feed.stop(assist_id, "协助人在网页上停了")
+    else:
+        now.stop("协助人在网页上叫停了，先问清楚再决定要不要接着做")
     return {"ok": True}
 
 
@@ -262,10 +288,18 @@ def get_config(_: bool = Depends(require_auth)):
 
 @router.post("/api/v1/plugins/remote_assist/config")
 def post_config(body: ConfigUpdate, _: bool = Depends(require_auth)):
+    """令牌只能在下面那个接口里换，这里传什么都不算：不然开着的旧页面一保存，刚换掉的旧令牌又能用了。"""
     try:
-        config.save_config(config.validate(body.config))
+        config.save_config(config.validate({**body.config, "feed_token": config.load_config().feed_token}))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _config_payload(config.load_config())
+
+
+@router.post("/api/v1/plugins/remote_assist/feed-token")
+def renew_feed_token(_: bool = Depends(require_auth)):
+    """换一个新的本机画面令牌，旧的马上不能用。"""
+    config.save_config(config.load_config().model_copy(update={"feed_token": config.new_token()}))
     return _config_payload(config.load_config())
 
 
@@ -576,6 +610,108 @@ async def client_leave(request: Request):
         await broker.end(call.assist["id"], "对方断开了")
         notify.left(call.assist["id"])
     return call.answer(ok=True)
+
+
+# ---- 本机接口：给同一台机器上的程序看画面 ----
+
+class FeedNone(BaseModel):
+    pass
+
+
+class FeedAssist(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+
+
+class FeedStart(FeedAssist):
+    view: Optional[Dict[str, Any]] = None
+
+
+class FeedFrame(FeedAssist):
+    after: int = 0
+    wait: float = Field(2, ge=0, le=8, allow_inf_nan=False)
+
+
+async def _feed_body(request: Request, model: Any) -> Any:
+    """每个入口都先过这里：宿主对这几个地址不查登录，验过了才读内容。"""
+    if refused := await asyncio.to_thread(feed.closed, request):
+        raise HTTPException(status_code=refused[0], detail=refused[1])
+    return await _body(request, model)
+
+
+def _not_ready(now: live.Live) -> JSONResponse:
+    said = {"calling": "正在等对方的程序来连", "asking": "正在等对方点同意", "lost": "对方断线了，正在等它连回来"}.get(now.state, "第一张画面还没到")
+    return JSONResponse({"detail": said, "state": now.state}, status_code=409)
+
+
+@client.post(f"{FEED}/list")
+async def feed_list(request: Request):
+    await _feed_body(request, FeedNone)
+
+    def source(item: Dict[str, Any]) -> Dict[str, Any]:
+        now = live.current(item["id"])
+        return {"id": item["id"], "name": item["name"], "online": broker.online(item), "screen": broker.allow(item["id"])["screenshot"],
+                "live": {"state": now.state, "purpose": now.purpose} if now is not None else None, "error": feed.error(item["id"])}
+
+    return {"sources": [source(item) for item in await asyncio.to_thread(store.list_assists) if item["state"] == "connected"]}
+
+
+@client.post(f"{FEED}/start", status_code=202)
+async def feed_start(request: Request):
+    body = await _feed_body(request, FeedStart)
+    assist = await asyncio.to_thread(_found, body.id)
+    try:
+        await feed.want(assist, feed.LOCAL, body.view)
+    except live.LiveError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    now = live.current(body.id)
+    if now is None:  # 刚查完到去开之间断了
+        raise HTTPException(status_code=409, detail=feed.error(body.id) or "没有开起来，再试一次")
+    return {"state": now.state}
+
+
+@client.post(f"{FEED}/windows")
+async def feed_windows(request: Request):
+    body = await _feed_body(request, FeedAssist)
+    now = live.current(body.id)
+    if now is None:
+        raise HTTPException(status_code=409, detail="还没有画面，先 start")
+    feed.seen(body.id, feed.LOCAL)
+    try:
+        screens, windows = await now.list_windows(using=False)
+    except live.LiveError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"screens": screens, "windows": windows}
+
+
+@client.post(f"{FEED}/frame")
+async def feed_frame(request: Request):
+    body = await _feed_body(request, FeedFrame)
+    now = live.current(body.id)
+    if now is None:
+        raise HTTPException(status_code=404, detail=feed.error(body.id) or "现在没有画面，先 start")
+    feed.seen(body.id, feed.LOCAL)
+    if now.state != "ready" or now.frame is None:
+        return _not_ready(now)
+    try:
+        frame = await now.watch(body.after, body.wait)
+    except live.LiveError as exc:
+        if (newer := live.current(body.id)) is not None:
+            return _not_ready(newer)
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if frame is None:
+        return Response(status_code=204, headers=_PRIVATE)
+    headers = {**_PRIVATE, "X-Frame": str(now.picture(frame)), "X-Size": f"{frame.w},{frame.h}", "X-Rect": ",".join(str(round(value)) for value in frame.rect),
+               "X-Age-Ms": str(max(0, round((time.monotonic() - frame.got) * 1000)))}
+    if frame.cursor:
+        headers["X-Cursor"] = ",".join(str(round(value)) for value in frame.cursor)
+    return Response(frame.jpeg, media_type="image/jpeg", headers=headers)
+
+
+@client.post(f"{FEED}/stop")
+async def feed_stop(request: Request):
+    body = await _feed_body(request, FeedAssist)
+    feed.leave(body.id, feed.LOCAL)
+    return {"ok": True}
 
 
 router.include_router(client)

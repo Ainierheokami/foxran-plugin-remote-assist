@@ -74,6 +74,10 @@ class Refused(Ended):
     """对方没有同意。"""
 
 
+class Replaced(Ended):
+    """只看的一场让给了要操控的。"""
+
+
 class _BadClient(Exception):
     """对方发来的东西不合约定。"""
 
@@ -258,16 +262,18 @@ class _Link:
 class Live:
     """一次协助里的一场操控。用 :func:`start` 开。"""
 
-    def __init__(self, assist_id: str, view: Dict[str, Any], control: bool, title: str) -> None:
+    def __init__(self, assist_id: str, view: Dict[str, Any], control: bool, title: str, purpose: str = "control") -> None:
         self.id = uuid.uuid4().hex[:12]
         self.assist_id = assist_id
         self.view = self._wanted = view
         self.control = control
+        self.purpose = purpose  # control 是 agent 开的；watch 是只看的，什么时候停由 feed.py 管
         self.title = title
         self.state = "calling"  # calling 等客户端来连 / asking 等对方同意 / ready / lost 断线 / ended
         self.paused = ""
         self.reason = ""
-        self.refused = False
+        self.refused = self.replaced = False
+        self._pics = _pics.get(assist_id, 0)
         self.screens: List[Dict[str, Any]] = []
         self.windows: List[Dict[str, Any]] = []
         self.can: List[str] = []  # 对方的程序会哪些后来加的本事
@@ -295,8 +301,20 @@ class Live:
 
     async def watch(self, after: int, timeout: float) -> Optional[Frame]:
         """给网页上旁观的人：内容和第 after 帧不同了就给。不算“有人在用”，不会因为开着网页就一直占着对方。"""
-        fresh = lambda: self.frame is not None and self.frame.pic != after
+        fresh = lambda: self.frame is not None and self.picture(self.frame) != after
         return self.frame if await self._until(fresh, timeout) else None
+
+    def picture(self, frame: Frame) -> int:
+        """给旁观的人用的画面编号：换了一场也接着往上走，不会和上一场的撞上。"""
+        return self._pics + frame.pic
+
+    async def until(self, ready: Callable[[], bool], timeout: float) -> bool:
+        """等到 ready 为真，或者到时间。这一场停了就抛 Ended。"""
+        return await self._until(ready, timeout)
+
+    def nudge(self) -> None:
+        """叫醒在等的，让它们再看一眼。"""
+        self._ring()
 
     def same_view(self, frame: Frame) -> bool:
         """这张图拍的是不是现在的画面范围。"""
@@ -389,10 +407,13 @@ class Live:
             raise LiveError("范围换了，但新画面一直没来")
         return frame
 
-    async def list_windows(self) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """现在的屏幕和窗口。"""
+    async def list_windows(self, using: bool = True) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """现在的屏幕和窗口。旁观的人来问时 using 为假，不算有人在用。"""
         async with self._turn:
+            used = self._used
             await self._ask("windows")
+            if not using:
+                self._used = used
         return self.screens, self.windows
 
     async def list_parts(self, window: str = "") -> Dict[str, Any]:
@@ -422,7 +443,10 @@ class Live:
     # -- 里面的 --
 
     def _ended(self) -> Ended:
-        return Refused(f"对方没有同意：{self.reason}") if self.refused else Ended(f"实时操控已经结束：{self.reason}")
+        if self.replaced:
+            return Replaced(self.reason)
+        what = "实时操控已经结束" if self.purpose == "control" else "画面停了"
+        return Refused(f"对方没有同意：{self.reason}") if self.refused else Ended(f"{what}：{self.reason}")
 
     def _ready(self) -> _Link:
         if self.state == "ended":
@@ -493,6 +517,8 @@ class Live:
         self._drop_acts(f"实时操控结束了：{reason}")
         self._drop_replies(f"实时操控结束了：{reason}")
         self.frame = None
+        if self.recent:
+            _pics[self.assist_id] = self._pics + self.recent[-1].n
         self.recent.clear()
         if self._watcher is not asyncio.current_task():
             self._watcher.cancel()
@@ -508,7 +534,7 @@ class Live:
                 self.cancel("对方的程序没有回话，不知道做了没有，先看看画面")
             if self.state == "lost" and now - self._lost_at > LOST_SECONDS:
                 self._end("对方断线后没有连回来")
-            elif now - self._used > IDLE_SECONDS and not self._acts:
+            elif self.purpose == "control" and now - self._used > IDLE_SECONDS and not self._acts:
                 self._end("太久没有动静，自动停了")
             try:
                 assist = await asyncio.to_thread(store.get, self.assist_id)
@@ -567,8 +593,10 @@ class Live:
             can = message.get("can")
             self.can = [item for item in can if isinstance(item, str)][:20] if isinstance(can, list) else []
         elif kind == "refused":
+            self._declined()
             self._end(_words(message) or "没说原因", refused=True)
         elif kind == "bye":
+            self._declined()
             self._end(_words(message) or "对方停止了操控")
         elif kind == "paused":
             self.paused = message["why"] if message.get("why") in list(PAUSED) else "button"
@@ -594,6 +622,11 @@ class Live:
         elif kind == "parts":
             self._reply("parts", _parts(message) if message.get("ok") is True else {"ok": False, "text": _words(message)})
         self._ring()
+
+    def _declined(self) -> None:
+        """是对方自己不让看的，不是断线、没人看这些。当场就记，免得别的程序抢在收尾前又来要。"""
+        if self.purpose == "watch":
+            declined[self.assist_id] = time.monotonic()
 
     def _list(self, message: Dict[str, Any]) -> None:
         for key, most in (("screens", 16), ("windows", 200)):
@@ -658,6 +691,8 @@ def _split(data: bytes) -> tuple[Dict[str, Any], bytes]:
 
 
 _lives: Dict[str, Live] = {}
+declined: Dict[str, float] = {}  # 只看的一场被对方拒绝或停掉的时刻，feed.py 用
+_pics: Dict[str, int] = {}  # 上一场的画面编到了多少
 _greeting: Dict["asyncio.Task[Optional[Live]]", str] = {}  # 正在核对的连接 -> 来源，先来的在前
 
 
@@ -669,7 +704,7 @@ def current(assist_id: str) -> Optional[Live]:
 def showing(assist_id: str) -> Optional[Dict[str, Any]]:
     """给网页看的：正在操控就说在做什么。"""
     live = _lives.get(assist_id)
-    return {"id": live.id, "state": live.state, "doing": live.doing, "paused": live.paused, "control": live.control} if live is not None else None
+    return {"id": live.id, "state": live.state, "doing": live.doing, "paused": live.paused, "control": live.control, "purpose": live.purpose} if live is not None else None
 
 
 def live_for(assist_id: str) -> Optional[Dict[str, Any]]:
@@ -682,6 +717,8 @@ def end_for(assist_id: str, reason: str) -> None:
     """协助结束时叫停。没有在操控就什么都不做。"""
     if live := _lives.get(assist_id):
         live.stop(reason)
+    _pics.pop(assist_id, None)
+    declined.pop(assist_id, None)
 
 
 async def shutdown() -> None:
@@ -694,18 +731,22 @@ async def shutdown() -> None:
         await asyncio.sleep(0.2)
 
 
-async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "") -> Live:
+async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control") -> Live:
     """开一场，等到对方同意、第一张画面到了才返回。"""
     view = check_view(view)
     if assist["state"] != "connected":
         raise LiveError("协助已经结束，或者对方还没连上")
-    if assist["id"] in _lives:
+    before = _lives.get(assist["id"])
+    if before is not None and not (before.purpose == "watch" and purpose == "control"):
         raise LiveError("这次协助已经有一场实时操控在进行")
     if not broker.online(assist):
         raise LiveError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
     if broker.allow(assist["id"])["screenshot"] == "never":
         raise LiveError("对方没有给看屏幕的权限，只有对方自己能放开。真需要就用 remote_computer 的 request 去请（want 写 screenshot，要操作再加 control）")
-    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80])
+    if before is not None:  # 从这里到登记新的之间不能有 await，不然别人会插进来
+        before.replaced = True
+        before.stop("协助人要开始操控，换成新的一场")
+    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80], purpose)
     broker.wake(assist["id"])
     try:
         if not await live._until(lambda: live.state != "calling", CALL_SECONDS):

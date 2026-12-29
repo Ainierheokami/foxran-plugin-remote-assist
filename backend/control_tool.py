@@ -170,6 +170,8 @@ class RemoteControlTool(BaseTool):
         if assist is None:
             return self._no("这个会话没有连着别人的电脑。让用户在网页「远程协助」里新建一次。")
         live = realtime.current(assist["id"])
+        if live is not None and live.purpose == "watch":
+            live = None  # 网页或本机程序只看的，不是她的；start 时会自动顶掉
         try:
             if action == "start":
                 return self._yes(await self._start(assist, live, view, title, session_ctx))

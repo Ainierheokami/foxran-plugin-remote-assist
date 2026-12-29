@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
+import secrets
 from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.logger import setup_logger
 
@@ -35,6 +36,9 @@ class RemoteAssistConfig(BaseModel):
     downloads_per_source: int = 30
     downloads_at_once: int = 30
     screenshots_mb: int = 2048
+    feed_enabled: bool = False
+    feed_token: str = Field("", repr=False)
+    feed_lan: bool = False
 
     def shown_operator(self) -> str:
         return self.operator or "Foxran 助手"
@@ -108,9 +112,25 @@ def validate(raw: dict) -> RemoteAssistConfig:
     return cfg
 
 
+def new_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def ensure_token() -> None:
+    """直接改文件打开本机画面接口的，补上令牌。"""
+    cfg = load_config()
+    if cfg.feed_enabled and not cfg.feed_token:
+        try:
+            save_config(cfg)
+        except OSError as exc:  # 没有令牌就谁也进不来，不耽误插件启用
+            logger.warning("本机画面接口的令牌没存上：%s", exc)
+
+
 def save_config(cfg: RemoteAssistConfig) -> None:
     from app.utils.yaml_utils import dump_yaml_preserving_comments
 
+    if cfg.feed_enabled and not cfg.feed_token:
+        cfg.feed_token = new_token()
     path = _path()
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

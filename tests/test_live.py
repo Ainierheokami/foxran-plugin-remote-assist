@@ -646,7 +646,7 @@ async def test_watching_from_the_page(stage, web):
     stage.client.box[0] += 200
     assert (await waiting).headers["x-frame"] > first.headers["x-frame"] and live._used == used
     live.status("正在找打印机设置")
-    assert (await web.get(url)).json()["live"] == {"id": live.id, "state": "ready", "doing": "正在找打印机设置", "paused": "", "control": True}
+    assert (await web.get(url)).json()["live"] == {"id": live.id, "state": "ready", "doing": "正在找打印机设置", "paused": "", "control": True, "purpose": "control"}
     assert (await web.post(f"{url}/live/stop")).status_code == 200
     assert live.state == "ended" and "网页上叫停" in live.reason and (await web.get(url)).json()["state"] == "connected"
     assert (await web.post(f"{url}/live/stop")).status_code == 404

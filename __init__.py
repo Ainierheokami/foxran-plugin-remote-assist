@@ -8,8 +8,8 @@ from pathlib import Path
 
 from app.logger import setup_logger
 
-from .backend import broker, guard, notify, place, store
-from .backend.api import CLIENT, DEBUG, DOWNLOAD, router
+from .backend import broker, config, guard, notify, place, store
+from .backend.api import CLIENT, DEBUG, DOWNLOAD, FEED, router
 from .backend.tools import TOOLS
 
 logger = setup_logger(__name__)
@@ -21,9 +21,9 @@ _sweeping = None
 
 # 实时操控单独放在两个文件里，在就接上
 _HERE = Path(__file__).resolve().parent / "backend"
-live = None
+live = feed = None
 if (_HERE / "live.py").is_file():
-    from .backend import live
+    from .backend import feed, live
 
     router.include_router(live.router)
 if (_HERE / "control_tool.py").is_file():
@@ -66,8 +66,10 @@ async def enable() -> None:
     global _sweeping
     guard.start()  # 最先：没拦上就不要启用
     if live is not None:
-        broker.live_for, broker.end_live = live.live_for, live.end_for
+        broker.live_for, broker.end_live = live.live_for, feed.end_for
     register_public_webhook(CLIENT, owner=OWNER)
+    await asyncio.to_thread(config.ensure_token)
+    register_public_webhook(FEED, owner=OWNER)  # 只放 POST、只放下面一段；每个入口自己验令牌
     register_public_get_prefix(DOWNLOAD, owner=OWNER)
     register_place(place.assisted_place, owner=OWNER)
     register_debug_route(DEBUG, "远程协助列表：谁的电脑、连没连着、对方给了哪些权限、能做哪些操作和各自的参数", owner=OWNER)
@@ -94,7 +96,7 @@ async def disable() -> None:
     notify.stop()
     guard.stop()
     if live is not None:
-        await live.shutdown()
+        await feed.shutdown()
     await broker.close()
 
 
