@@ -262,7 +262,8 @@ async def test_two_watchers_share_the_better_picture(scene, web, local):
     await asyncio.gather(web.post(f"{scene.page}/live/watch"), local("start", id=scene.id), local("start", id=scene.id))
     await until(scene.ready)
     now = scene.now()
-    assert len(scene.asked()) == 1 and scene.asked()[0]["view"]["max"] == 1920
+    await until(lambda: now.view["max"] == 1920)  # 谁先到不一定，先按小的开了也会换成大的
+    assert len(scene.asked()) == 1
     window = {"mode": "window", "window": "0x50a2", "max": 400, "fps": 1, "quality": 30}
     assert (await local("start", id=scene.id, view=window)).status_code == 202
     await until(lambda: now.view == {"mode": "window", "window": "0x50a2", "max": 640, "fps": 2, "quality": 50})  # 范围听本机的，规格取高的

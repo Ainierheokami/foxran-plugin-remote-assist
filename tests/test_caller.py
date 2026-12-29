@@ -64,7 +64,7 @@ async def test_no_ticket_unless_the_door_is_open(web, place):  # noqa: F811
     config.save_config(config.RemoteAssistConfig(feed_enabled=True))
     first, second = ticket(ctx), ticket(ctx)
     assert first != second and len(first) >= 32
-    assert not any(ctx is part for _, turn in caller._tickets.values() for part in vars(turn).values())  # 会话本身不留
+    assert not any(ctx is part for _, turn, _ in caller._tickets.values() for part in vars(turn).values())  # 会话本身不留
 
 
 async def test_what_it_says(play, caplog):
@@ -97,9 +97,13 @@ async def test_unknown_and_expired(play):
             got = await play.local(name, id=play.id, ticket=bad, **more)
             assert got.status_code == 403 and "认不出" in got.json()["detail"]
     kept = ticket(play.owner)
-    until_, turn = caller._tickets[kept]
+    until_, turn, born = caller._tickets[kept]
     assert abs(until_ - time.monotonic() - 600) < 5
-    caller._tickets[kept] = (time.monotonic() - 1, turn)
+    caller._tickets[kept] = (time.monotonic() + 1, turn, born)  # 一直有人来问的顺延，最多一天
+    assert (await play.local("caller", ticket=kept)).status_code == 200 and caller._tickets[kept][0] > time.monotonic() + 590
+    caller._tickets[kept] = (time.monotonic() + 1, turn, born - caller.LONGEST_SECONDS)
+    assert (await play.local("caller", ticket=kept)).status_code == 200 and caller._tickets[kept][0] < time.monotonic() + 2
+    caller._tickets[kept] = (time.monotonic() - 1, turn, born)
     assert (await play.local("caller", ticket=kept)).status_code == 404
     ticket(play.owner)
     assert kept not in caller._tickets  # 过期的顺手清掉

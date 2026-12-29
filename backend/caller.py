@@ -1,6 +1,6 @@
 """MCP 调用带的票据：让本机程序（GameSight）知道这一次是替谁调用的。
 
-票据只在内存里，随机、十分钟作废，只对应那一轮的会话和说话的人；他能用什么每次来问都现算。票据不写日志。
+票据只在内存里，随机、十分钟没人来问就作废（在跑的脚本一直在问，最多顺延一天），只对应那一轮的会话和说话的人；他能用什么每次来问都现算。票据不写日志。
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ from .shares import CannotUse, Grant
 logger = setup_logger(__name__)
 
 KEY = "foxran/caller"
-KEEP_SECONDS = 600.0
+KEEP_SECONDS, LONGEST_SECONDS = 600.0, 24 * 3600.0
 MOST = 5000
 UNKNOWN = "认不出是替谁调用的（票据过期了，或者不是这里发的），让她重新调用一次"
 
-_tickets: "OrderedDict[str, tuple[float, Turn]]" = OrderedDict()
+_tickets: "OrderedDict[str, tuple[float, Turn, float]]" = OrderedDict()
 
 
 def meta(session_ctx: Any, server: str, tool: str) -> Optional[Dict[str, str]]:
@@ -50,7 +50,7 @@ def issue(turn: Turn) -> str:
     while _tickets and (len(_tickets) >= MOST or next(iter(_tickets.values()))[0] <= now):
         _tickets.popitem(last=False)
     ticket = secrets.token_urlsafe(24)
-    _tickets[ticket] = (now + KEEP_SECONDS, turn)
+    _tickets[ticket] = (now + KEEP_SECONDS, turn, now)
     return ticket
 
 
@@ -59,8 +59,14 @@ def clear() -> None:
 
 
 def _turn(ticket: str) -> Optional[Turn]:
-    until, turn = _tickets.get(ticket, (0.0, None))
-    return turn if until > time.monotonic() else None
+    """还有效就顺延。能用什么每次现算，顺延不会多给权限，收回了照样马上知道。"""
+    now = time.monotonic()
+    until, turn, born = _tickets.get(ticket, (0.0, None, 0.0))
+    if turn is None or until <= now:
+        return None
+    _tickets[ticket] = (max(until, min(now + KEEP_SECONDS, born + LONGEST_SECONDS)), turn, born)
+    _tickets.move_to_end(ticket)
+    return turn
 
 
 def why_not(grant: Grant, operate: bool) -> str:
