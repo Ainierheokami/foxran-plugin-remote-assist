@@ -650,3 +650,16 @@ async def test_watching_from_the_page(stage, web):
     assert (await web.post(f"{url}/live/stop")).status_code == 200
     assert live.state == "ended" and "网页上叫停" in live.reason and (await web.get(url)).json()["state"] == "connected"
     assert (await web.post(f"{url}/live/stop")).status_code == 404
+
+
+async def test_a_helper_gets_the_picture_instead_of_her(stage, use):
+    """请来接手的在用时，图交给 TA，不附给主模型；发起、结束和请对方放权不交出去。"""
+    from app.tasks.core.inline_vision import IMAGE_SINK
+
+    ctx = SimpleNamespace(**{**vars(use.ctx), "session_notes": {IMAGE_SINK: []}})
+    started = await use("start", title="设默认打印机", ctx=ctx)
+    assert started.success, started.error
+    assert len(ctx.session_notes[IMAGE_SINK]) == 1 and use.seen == []
+    kit = sys.modules[f"{NAME}.backend.place"].helper_kit(ctx.session_id)
+    assert kit.tools == ["remote_computer", "remote_control"] and {"start", "end", "request"} == set(kit.kept["remote_computer"])
+    assert sys.modules[f"{NAME}.backend.place"].helper_kit("别的会话") is None

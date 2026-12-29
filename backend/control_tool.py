@@ -266,7 +266,7 @@ class RemoteControlTool(BaseTool):
 
     async def _picture(self, live: Live, frame: Optional[Frame], ctx: Any, again: bool = False) -> str:
         """把画面附给主模型，返回说明。没变就不附，除非 again。"""
-        from app.tasks.core.inline_vision import defer_tool_images
+        from app.tasks.core.inline_vision import hand_over_images
 
         if frame is None:
             raise LiveError("画面没传过来（对方可能断线了，会自己连回来），过几秒再 look。")
@@ -286,7 +286,7 @@ class RemoteControlTool(BaseTool):
             return f"{notes}画面和上一张一样，没变，不重复附图。"
         url, w, h = await asyncio.to_thread(_fit, frame)
         # 放进空的上下文里交：不然宿主会把工具给模型看过的图存进媒体缓存，对方的屏幕不该落盘
-        given = Context().run(defer_tool_images, str(ctx.session_id), [url], f"对方屏幕，第 {frame.n} 帧，{w}×{h}。动作的坐标照最后这张图写：")
+        given = Context().run(hand_over_images, ctx, [url], f"对方屏幕，第 {frame.n} 帧，{w}×{h}。动作的坐标照最后这张图写：")
         if not given:
             raise LiveError("图没能附给你，再 look 一次。")
         _shown[live] = _Shown(frame, w, h)

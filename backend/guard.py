@@ -322,6 +322,7 @@ def _only(*actions: str) -> Rule:
 ALLOWED: Dict[str, tuple[Union[bool, Rule], str]] = {
     "remote_computer": (True, "协助本身；能做什么由对方定，往对方送本机内容另外问"),
     "remote_control": (True, "同上"),
+    "bring_helper": (True, "用户点名请来接手的；交代的话里有没有本机内容在请的时候问；它自己碰不到本机"),
     "sandbox": (_sandboxed, "没绑项目时在这个对话自己的容器里跑"),
     "run_command": (_sandboxed, "同上；绑了项目或指定 SSH 目标就是真的机器，要问"),
     "read_file": (_sandboxed, "没绑项目时只看得到这个对话的沙盒"),
@@ -371,8 +372,17 @@ async def _passes(rules: Dict[str, tuple[Union[bool, Rule], str]], ctx: Any, mar
     return rule if isinstance(rule, bool) else await rule(ctx, mark, args)
 
 
+def _helping(ctx: Any) -> bool:
+    """请来的帮手在用工具：交代给它的话已经问过了，它自己读不到本机，手上不会有别的本机内容。"""
+    from app.tasks.core.inline_vision import IMAGE_SINK
+
+    return (getattr(ctx, "session_notes", None) or {}).get(IMAGE_SINK) is not None
+
+
 def _sends(name: str, args: Params) -> bool:
     """这一下会不会把字送到对方电脑上：命令、文件、打字，还有给对方看的说明、要打开的路径。"""
+    if name == "bring_helper":  # 交代的话会发给外部服务，也可能被写到对方电脑上
+        return True
     if name == "remote_control":
         steps = args.get("steps") or []
         return bool(args.get("title")) or args.get("action") == "act" and any(not isinstance(step, dict) or step.get("do") in ("type", "key") for step in steps)
@@ -425,7 +435,7 @@ async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]
     if action:
         if await _passes(ACTIONS, ctx, mark, name, args):
             return None
-    elif _sends(name, args) and mark.read:
+    elif _sends(name, args) and mark.read and not _helping(ctx):
         known = "；".join(mark.read)
         return await _ask(mark, name, args, f"要把下面的内容送到对方电脑上。她在这个对话里看过本机的东西（{known}），确认里面没有不该给对方的")
     elif await _passes(ALLOWED, ctx, mark, name, args):

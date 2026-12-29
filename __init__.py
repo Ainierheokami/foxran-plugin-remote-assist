@@ -60,6 +60,7 @@ async def _sweep() -> None:
 async def enable() -> None:
     from app.api.debug_tokens import register_debug_route
     from app.api.public_paths import register_public_get_prefix, register_public_webhook
+    from app.council.helper import register_kit
     from app.projects.environments import register_place
     from app.runtime.session_resources import register_release_hook
 
@@ -72,6 +73,7 @@ async def enable() -> None:
     register_public_webhook(FEED, owner=OWNER)  # 只放 POST、只放下面一段；每个入口自己验令牌
     register_public_get_prefix(DOWNLOAD, owner=OWNER)
     register_place(place.assisted_place, owner=OWNER)
+    register_kit(place.helper_kit, owner=OWNER)
     register_debug_route(DEBUG, "远程协助列表：谁的电脑、连没连着、对方给了哪些权限、能做哪些操作和各自的参数", owner=OWNER)
     register_debug_route(f"{DEBUG}/{{id}}/ops", "在对方电脑上做一件事，等到有结果；要对方同意的会弹窗问，reason 对方看得到",
                          method="POST", scope="exec", params="JSON: kind*, args*, title, reason, impact", owner=OWNER)
@@ -84,11 +86,12 @@ async def enable() -> None:
 
 async def disable() -> None:
     from app.api import debug_tokens, public_paths
+    from app.council.helper import unregister_kits
     from app.projects import environments
     from app.runtime.session_resources import unregister_release_hook
 
     global _sweeping
-    for unregister in (public_paths.unregister_owner, environments.unregister_places, debug_tokens.unregister_debug_routes, unregister_release_hook):
+    for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, debug_tokens.unregister_debug_routes, unregister_release_hook):
         unregister(OWNER)
     if _sweeping is not None:
         _sweeping.cancel()

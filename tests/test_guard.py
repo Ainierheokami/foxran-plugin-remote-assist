@@ -325,3 +325,25 @@ async def test_nothing_is_left_when_the_plugin_stops(world):
     guard.stop()
     assert not gates._gates and not private_sessions.not_learned(session)
     assert (await world.call("coding_agent", session, prompt="x")).success
+
+
+async def test_a_helper_is_asked_about_once_not_at_every_step(world, monkeypatch):
+    """交代给帮手的话会发出去，看过本机的东西就要问；它自己读不到本机，做的时候不再一步步问。"""
+    from app.tasks.core.inline_vision import IMAGE_SINK
+
+    asked = []
+
+    async def ask(_mark, name, *_):
+        asked.append(name)
+
+    monkeypatch.setattr(guard, "_ask", ask)
+    guard.put("s9", time.time() + 60)
+    hers, helping = ctx("s9"), ctx("s9")
+    helping.session_notes[IMAGE_SINK] = []
+    assert await guard.gate(hers, "bring_helper", {"task": "修"}, False) is None and asked == []
+    guard.of("s9").read = ["看了本机文件"]
+    await guard.gate(hers, "bring_helper", {"task": "修"}, False)
+    await guard.gate(helping, "remote_computer", {"action": "run", "command": "dir"}, False)
+    assert asked == ["bring_helper"]
+    await guard.gate(helping, "coding_agent", {"command": "dir"}, False)  # 不是协助的工具，照样问
+    assert asked == ["bring_helper", "coding_agent"]
