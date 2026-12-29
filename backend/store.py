@@ -120,12 +120,23 @@ def _expire(db: sqlite3.Connection) -> None:
 def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
     now = time.time()
     db.execute("UPDATE assists SET state='ended', ended_at=?, end_reason=?, code_hash=NULL, code_key='' WHERE id=? AND state!='ended'", (now, reason, assist_id))
+    _codes.pop(assist_id, None)
     db.execute("UPDATE ops SET state='cancelled', done_at=?, text='协助已经结束' WHERE assist_id=? AND state IN ('queued','sent')", (now, assist_id))
+
+
+_codes: Dict[str, str] = {}  # 等着连接的配对码，给网页一直显示。只在内存里，不落盘，重启就没了
+
+
+def waiting_code(assist: Dict[str, Any]) -> str:
+    """还没连上、没过期的给配对码，别的都是空的。"""
+    if assist["state"] != "waiting":
+        _codes.pop(assist["id"], None)
+    return _codes.get(assist["id"], "")
 
 
 def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "",
            starter: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], str]:
-    """返回这次协助和配对码；配对码只在这里出现一次，库里只有从它算出来的钥匙。"""
+    """返回这次协助和配对码。库里只有从配对码算出来的钥匙。"""
     code, now, assist_id = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH)), time.time(), uuid.uuid4().hex[:12]
     key = seal.stretch(code)
     tag = _hash(seal.tag(key))
@@ -135,6 +146,10 @@ def create(name: str, operator: str, minutes: int, session_id: str, device_id: s
                    (assist_id, name, operator, minutes, session_id, now, tag, now + CODE_SECONDS, device_id,
                     json.dumps(starter, ensure_ascii=False) if starter else "", key.hex()))
         _remember(db, tag)
+        still = {row[0] for row in db.execute("SELECT id FROM assists WHERE state='waiting'")}
+        for gone in _codes.keys() - still:
+            _codes.pop(gone, None)
+        _codes[assist_id] = code
     found = get(assist_id)
     assert found is not None
     return found, code
@@ -233,24 +248,34 @@ def join(tag: str, link: bytes, info: Dict[str, Any], device_key: str = "") -> O
                          "WHERE state='waiting' AND code_hash=? RETURNING *",
                          (_hash(token), link.hex(), json.dumps(info, ensure_ascii=False), now, now, _hash(tag))).fetchone()
         if row is not None:
+            _codes.pop(row["id"], None)
             row = _recognise(db, row, info, device_key, now)
             _remember(db, _hash(token))
     found = _assist(row)
     return (found, token) if found else None
 
 
+def _named(info: Dict[str, Any], known: Optional[sqlite3.Row]) -> str:
+    """新建时没写是谁的电脑：用以前起过的名字，没有就用对方报来的电脑名。是别人报来的，压成一行、去掉看不见的字符。"""
+    if known:
+        return str(known["name"])
+    name = "".join(char if char.isprintable() else " " for char in str(info.get("computer") or ""))
+    return " ".join(name.split())[:40] or "对方的电脑"
+
+
 def _recognise(db: sqlite3.Connection, row: sqlite3.Row, info: Dict[str, Any], key: str, now: float) -> sqlite3.Row:
     """按客户端带来的编号认电脑；没见过的记成新的一台。以真正连上来的为准，不管新建时选的是哪台。"""
     device_id = ""
+    known = db.execute("SELECT id, name FROM devices WHERE key_hash=?", (_hash(key),)).fetchone() if key else None
+    name = row["name"] or _named(info, known)
     if key:
-        known = db.execute("SELECT id FROM devices WHERE key_hash=?", (_hash(key),)).fetchone()
         device_id = known["id"] if known else uuid.uuid4().hex[:12]
         db.execute("INSERT INTO devices(id,key_hash,name,info,created_at,last_seen) VALUES (?,?,?,?,?,?) "
                    "ON CONFLICT(id) DO UPDATE SET info=excluded.info, last_seen=excluded.last_seen",
-                   (device_id, _hash(key), row["name"], json.dumps(info, ensure_ascii=False), now, now))
+                   (device_id, _hash(key), name, json.dumps(info, ensure_ascii=False), now, now))
     if row["device_id"] and row["device_id"] != device_id:
         info = {**info, "notice": "和新建时选的不是同一台电脑"}
-    return db.execute("UPDATE assists SET device_id=?, info=? WHERE id=? RETURNING *", (device_id, json.dumps(info, ensure_ascii=False), row["id"])).fetchone()
+    return db.execute("UPDATE assists SET name=?, device_id=?, info=? WHERE id=? RETURNING *", (name, device_id, json.dumps(info, ensure_ascii=False), row["id"])).fetchone()
 
 
 def list_devices() -> List[Dict[str, Any]]:

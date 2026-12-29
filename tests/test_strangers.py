@@ -324,7 +324,7 @@ async def test_turning_it_off_sends_the_waiting_ones_away(served):
 
 # ---- 哪些不用登录、停用后还剩什么 ----
 
-OPEN = {f"{C}/look", f"{C}/join", f"{C}/poll", f"{C}/result", f"{C}/leave", f"{api.DOWNLOAD}/windows", live.PATH}
+OPEN = {f"{C}/look", f"{C}/join", f"{C}/poll", f"{C}/result", f"{C}/leave", f"{api.DOWNLOAD}/windows", f"{api.DOWNLOAD}/start", live.PATH}
 
 
 async def test_everything_else_needs_a_login(plugin):

@@ -51,7 +51,7 @@ async def do(**args):
 async def test_a_code_opens_once_and_shows_who_is_asking_first(web):
     made = (await web.post(URL, json={"name": "客户甲", "operator": "小林", "origin": "https://help.example.com"})).json()
     assert web.made[0].privacy.enabled  # 网页上新建的会话是隐私的
-    assert f"https://help.example.com{api.DOWNLOAD}/windows" in made["invite"] and made["code"] in made["invite"]
+    assert made["link"] == f"https://help.example.com{api.DOWNLOAD}/start#{made['code']}" and made["link"] in made["invite"] and made["code"] in made["invite"]
     typed = made["code"].lower().replace("-", " ")
     assert (await web.post(f"{C}/look", json={"code": typed})).json() == {"operator": "小林", "minutes": 120}
     body = {"code": typed, "allow": ALL_ASK}
@@ -300,6 +300,45 @@ async def test_the_program_carries_the_address_in_its_name(web, monkeypatch, hea
     assert "evil" not in got.headers["content-disposition"]
 
 
+@pytest.mark.asyncio
+async def test_nothing_to_fill_in_and_the_name_comes_with_the_computer(web, monkeypatch):
+    titles = {}
+    monkeypatch.setattr(api, "get_history_store", lambda: SimpleNamespace(get_session=lambda sid: {"title": titles.get(sid, api.UNTITLED), "user_id": "u"}))
+
+    async def rename(sid, request, user_id):
+        titles[sid] = request.title
+
+    monkeypatch.setattr(api, "update_session", rename)
+    made = (await web.post(URL, json={"minutes": 30, "origin": "https://help.example.com"})).json()
+    assert made["name"] == "" and web.made[-1].title == api.UNTITLED
+    assert (await web.post(f"{C}/look", json={"code": made["code"]})).json() == {"operator": "Foxran 助手", "minutes": 30}
+    shown = (await web.get(f"{URL}/{made['id']}?origin=https://help.example.com")).json()  # 没连上之前一直看得到
+    assert (shown["code"], shown["link"]) == (made["code"], made["link"])
+    assert made["code"] not in str((await web.get(URL)).json()) and made["code"] not in str(api.debug_assists(True))
+    await join(web, made["code"], device="一", computer="DESK\n\u202e-01")
+    shown = (await web.get(f"{URL}/{made['id']}")).json()
+    assert shown["name"] == "DESK -01" and "code" not in shown and "link" not in shown and titles == {made["session_id"]: "协助：DESK -01"}
+    assert made["id"] not in store._codes and store.list_devices()[0]["name"] == "DESK -01"
+    store.rename_device(store.list_devices()[0]["id"], "前台电脑")
+    titles[""] = ""
+    again = (await web.post(URL, json={})).json()
+    titles[again["session_id"]] = "我起的名字"
+    await join(web, again["code"], device="一", computer="DESK-01")
+    assert store.get(again["id"])["name"] == "前台电脑" and titles[again["session_id"]] == "我起的名字"
+    third = (await web.post(URL, json={})).json()
+    await join(web, third["code"])
+    assert store.get(third["id"])["name"] == "对方的电脑"
+
+
+@pytest.mark.asyncio
+async def test_the_start_page_only_runs_its_own_script(web):
+    got = await web.get(f"{api.DOWNLOAD}/start")
+    script = got.text.split("<script>")[1].split("</script>")[0]
+    policy = got.headers["content-security-policy"]
+    assert base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() in policy and "default-src 'none'" in policy
+    assert got.headers["referrer-policy"] == "no-referrer" and "http" not in got.text.replace("http-equiv", "")
+
+
 def fake_release(monkeypatch, *replies, sha=b"MZ1"):
     """换掉下载。返回剩下没用到的回应。"""
     left = list(replies)
@@ -508,12 +547,12 @@ async def test_starting_in_a_group_never_shows_the_code_there(web, chats):
     assert done.success and "配对码：" not in done.data and "不是隐私会话" in done.data
     intro, told = chats.private.core.sender
     code = code_in(told)
-    assert "https://help.example.com/api/remote-assist/download/windows" in told and "王先生的电脑" in intro
+    assert "https://help.example.com/api/remote-assist/download/start#" in told and "王先生的电脑" in intro
     assert chats.group.core.sender == [] and len(chats.group.core.log.messages) == 0
     assert code not in done.data and code.replace("-", "") not in done.data
     assert code not in str([message.content for message in chats.private.core.log.messages])  # 只发出去，不留在记录里
     # 电脑主人是另一个人：拿着转来的码连上，之后在原来的群里接着做
-    assert (await web.post(f"{C}/look", json={"code": code})).json()["operator"] == "老王"
+    assert (await web.post(f"{C}/look", json={"code": code})).json()["operator"] == "Foxran 助手"
     auth = await join(web, code)
     looked, _ = await asyncio.gather(do(action="query", name="system", session_ctx=chats.group), answer(web, auth, state="done", text="Windows 11"))
     assert looked.data == "Windows 11"

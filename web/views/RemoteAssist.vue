@@ -8,12 +8,12 @@
           <p class="mt-1 text-sm text-muted-foreground">帮别人查电脑问题。对方主动连过来，能做什么由对方在自己电脑上定</p>
         </div>
         <div class="flex flex-wrap gap-2">
-          <a href="/api/remote-assist/download/windows" title="给对方用的小程序，新建协助后发给对方的说明里也有下载链接" class="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-medium hover:bg-muted"><Download class="h-4 w-4" />下载程序（Windows）</a>
+          <a href="/api/remote-assist/download/windows" title="给对方用的小程序，新建协助后发给对方的地址打开也会下载" class="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-medium hover:bg-muted"><Download class="h-4 w-4" />下载程序（Windows）</a>
           <button type="button" class="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90" @click="create()"><Plus class="h-4 w-4" />新建协助</button>
         </div>
       </div>
       <p v-if="error" role="alert" class="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{{ error }}</p>
-      <p v-if="loaded && !assists.length && !devices.length && !guards.length" class="rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">还没有协助。新建一个，把配对码发给对方就能开始</p>
+      <p v-if="loaded && !assists.length && !devices.length && !guards.length" class="rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">还没有协助。新建一个，把地址发给对方就能开始</p>
 
       <div v-else class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]">
         <div class="space-y-5">
@@ -21,7 +21,7 @@
             <h2 class="text-sm font-medium text-muted-foreground">{{ group.title }}</h2>
             <button v-for="item in group.items" :key="item.id" type="button" class="flex w-full items-center gap-3 rounded-lg border bg-card p-4 text-left hover:bg-muted/50" :class="item.id === current && 'border-primary'" :aria-pressed="item.id === current" @click="open(item.id)">
               <span class="h-2 w-2 shrink-0 rounded-full" :class="item.state === 'ended' ? 'bg-muted-foreground/40' : item.online ? 'bg-green-600' : 'bg-amber-500'" />
-              <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ item.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ describe(item) }}</span></span>
+              <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ item.name || '新的协助' }}</span><span class="block truncate text-xs text-muted-foreground">{{ describe(item) }}</span></span>
               <span v-if="item.state === 'connected'" class="shrink-0 text-xs tabular-nums text-muted-foreground">剩余 {{ timeLeft(item.ends_at, now) }}</span>
             </button>
           </section>
@@ -44,14 +44,14 @@
             <h2 class="text-sm font-medium text-muted-foreground">协助过的电脑</h2>
             <button v-for="item in devices" :key="item.id" type="button" class="flex w-full items-center gap-3 rounded-lg border bg-card p-4 text-left hover:bg-muted/50" :class="item.id === picked && 'border-primary'" :aria-pressed="item.id === picked" @click="pick(item.id)">
               <Monitor class="h-4 w-4 shrink-0 text-muted-foreground" />
-              <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ item.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ [item.info.os, `协助过 ${item.assists} 次`].filter(Boolean).join(' · ') }}</span></span>
+              <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ item.name || '新的协助' }}</span><span class="block truncate text-xs text-muted-foreground">{{ [item.info.os, `协助过 ${item.assists} 次`].filter(Boolean).join(' · ') }}</span></span>
               <span class="shrink-0 text-xs text-muted-foreground">{{ ago(item.last_seen) }}</span>
             </button>
           </section>
           <section v-if="unknown.length" class="space-y-2">
             <h2 class="text-sm font-medium text-muted-foreground">没认出电脑的记录</h2>
             <button v-for="item in unknown" :key="item.id" type="button" class="block w-full rounded-lg border bg-card p-4 text-left hover:bg-muted/50" :class="item.id === current && 'border-primary'" :aria-pressed="item.id === current" @click="open(item.id)">
-              <span class="block truncate font-medium">{{ item.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ describe(item) }}</span>
+              <span class="block truncate font-medium">{{ item.name || '新的协助' }}</span><span class="block truncate text-xs text-muted-foreground">{{ describe(item) }}</span>
             </button>
           </section>
         </div>
@@ -59,13 +59,14 @@
         <DevicePanel v-if="device" :key="device.id" :device="device" :assists="assists.filter((item) => item.device_id === picked && item.state !== 'waiting')" @close="close" @open="open" @again="create(device)" @changed="refresh" />
         <aside v-else-if="detail" class="space-y-4 rounded-lg border bg-card p-4 lg:sticky lg:top-0">
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0"><h2 class="truncate font-semibold">{{ detail.name }}</h2><p class="text-xs text-muted-foreground">{{ describe(detail) }}</p>
+            <div class="min-w-0"><h2 class="truncate font-semibold">{{ detail.name || '新的协助' }}</h2><p class="text-xs text-muted-foreground">{{ describe(detail) }}</p>
               <button v-if="owner" type="button" class="text-xs underline underline-offset-2" @click="pick(owner.id)">这台电脑：{{ owner.name }}</button></div>
             <button type="button" class="rounded p-1 text-muted-foreground hover:bg-muted" aria-label="关闭详情" @click="close"><X class="h-4 w-4" /></button>
           </div>
           <dl v-if="Object.keys(detail.info).length" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
             <template v-for="(value, key) in detail.info" :key="key"><dt class="text-muted-foreground">{{ labels[key] || key }}</dt><dd class="break-all">{{ value }}</dd></template>
           </dl>
+          <PairCard v-if="detail.state === 'waiting'" :assist="detail" :now="now" />
           <LiveView v-if="detail.live" :key="detail.live.id" :assist="detail.id" :live="detail.live" @changed="refresh" />
           <div v-if="detail.state === 'connected'">
             <h3 class="mb-2 text-sm font-medium">对方现在给的权限</h3>
@@ -74,7 +75,7 @@
             </dl>
             <p v-else class="text-sm text-muted-foreground">没连着，连上后才知道</p>
           </div>
-          <div>
+          <div v-if="detail.state !== 'waiting'">
             <h3 class="mb-2 text-sm font-medium">操作记录</h3>
             <p v-if="!detail.ops?.length" class="text-sm text-muted-foreground">还没有操作</p>
             <ul v-else class="max-h-[50vh] space-y-2 overflow-y-auto">
@@ -98,7 +99,7 @@
           </div>
           <div class="flex flex-wrap gap-2 border-t pt-4">
             <button v-if="detail.session_id" type="button" :class="action" @click="chat(detail.session_id)">打开对话</button>
-            <button type="button" :class="action" @click="download">导出记录</button>
+            <button v-if="detail.state !== 'waiting'" type="button" :class="action" @click="download">导出记录</button>
             <button v-if="detail.state !== 'ended'" type="button" class="rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-destructive-foreground hover:bg-destructive/90" :disabled="busy" @click="act('end')">{{ sure === 'end' ? '确定结束？' : '结束协助' }}</button>
             <button v-else type="button" :class="[action, 'text-destructive']" :disabled="busy" @click="act('delete')">{{ sure === 'delete' ? '确定删除？' : '删除记录' }}</button>
           </div>
@@ -106,7 +107,7 @@
       </div>
     </div>
 
-    <AssistCreate v-if="creating" :again="again" :now="now" :assists="assists" @close="creating = false" @created="refresh" @chat="chat" />
+    <AssistCreate v-if="creating" :again="again" @close="creating = false" @created="created" />
     <div v-if="picture" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" role="dialog" aria-label="截图" @click="hide"><img :src="picture" alt="对方的屏幕截图" class="max-h-full max-w-full rounded" /></div>
   </div>
   </div>
@@ -118,6 +119,7 @@ import { Download, Monitor, Plus, X } from 'lucide-vue-next'
 import AssistCreate from './AssistCreate.vue'
 import DevicePanel from './DevicePanel.vue'
 import LiveView from './LiveView.vue'
+import PairCard from './PairCard.vue'
 import { failureReason, useRouter } from '../host'
 import { allowed, assistImage, assistReport, deleteAssist, did, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
 
@@ -181,6 +183,10 @@ async function refresh() {
 function create(on?: AssistDevice) {
   again.value = on && { device: on, last: assists.value.find((item) => item.device_id === on.id) }
   creating.value = true
+}
+function created(id: string) {
+  creating.value = false
+  open(id)
 }
 function pick(id: string) {
   close()

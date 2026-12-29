@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import ipaddress
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlsplit
 
@@ -17,7 +20,8 @@ from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
 
 from app.api.endpoints.auth import get_current_user_id, require_auth
-from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
+from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, UpdateSessionRequest, create_session, update_session
+from app.conversation.store import get_history_store
 from app.logger import setup_logger
 
 from . import broker, config, guard, limits, live, notify, program, seal, store
@@ -77,19 +81,43 @@ def show_code(code: str) -> str:
     return "-".join(code[at:at + 4] for at in range(0, len(code), 4))
 
 
+def link(site: str, code: str) -> str:
+    """给电脑主人的地址：打开就下载，页面上有配对码。码在 # 后面，浏览器不会发给服务器，访问日志和中间的代理都看不到。"""
+    return f"{site}{DOWNLOAD}/start#{show_code(code)}"
+
+
 def invite(site: str, code: str) -> str:
-    """整段转给电脑主人的说明。"""
-    return (f"请下载并打开这个小程序（Windows，不用安装）：\n{site}{DOWNLOAD}/windows\n"
-            f"配对码：{show_code(code)}（{store.CODE_SECONDS // 60} 分钟内有效，只能用一次）\n"
-            f"如果要填服务器地址，填 {site}\n"
+    """整段转给电脑主人的说明。有的聊天软件会弄丢 # 后面的，所以配对码再写一遍。"""
+    return (f"用要帮忙的那台 Windows 电脑打开这个地址，会自动下载一个小程序（不用安装）：\n{link(site, code)}\n"
+            f"打开程序，填配对码：{show_code(code)}（{store.CODE_SECONDS // 60} 分钟内有效，只能用一次）\n"
             "连接前会先问你同不同意、给哪些权限，随时能改，关掉窗口就断开。")
 
 
 # ---- 网页 ----
 
+UNTITLED = "远程协助"  # 还不知道是谁的电脑时，会话先叫这个
+
+
+async def _retitle(assist: Dict[str, Any]) -> None:
+    """连上以后知道是哪台了，给网页上单独开的那个会话改名。起过别的名字的不动。"""
+    try:
+        session = await asyncio.to_thread(get_history_store().get_session, assist["session_id"])
+        if session and session.get("title") == UNTITLED:
+            await update_session(assist["session_id"], UpdateSessionRequest(title=f"协助：{assist['name']}"), session["user_id"])
+    except Exception:
+        logger.warning("[远程协助] 会话没改成名字", exc_info=True)
+
+
+def _pairing(assist: Dict[str, Any], origin: str) -> Dict[str, str]:
+    """还没连上时给网页看的配对码和地址。调试令牌的接口不带。"""
+    code = store.waiting_code(assist)
+    site = config.load_config().site_url or origin.rstrip("/")
+    return {"code": show_code(code), "link": link(site, code), "invite": invite(site, code)} if code else {}
+
+
 class AssistCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=40)
-    operator: str = Field(..., min_length=1, max_length=30, description="给对方看的协助人名字")
+    name: str = Field("", max_length=40, description="不填就在连上以后用对方的电脑名")
+    operator: str = Field("", max_length=30, description="给对方看的协助人名字，不填就用设置里的")
     minutes: int = Field(120, ge=config.MIN_MINUTES, le=config.MAX_MINUTES)
     device_id: str = Field("", max_length=40, description="再次协助时填：预计是哪台电脑。最后以真正连上来的为准")
     origin: str = Field("", max_length=200, description="网页现在用的地址，设置里没填对外网址时用它写说明")
@@ -107,24 +135,25 @@ async def create_assist(body: AssistCreate, user_id: str = Depends(get_current_u
         raise HTTPException(status_code=404, detail="没有这台电脑")
     if await asyncio.to_thread(store.open_count) >= config.load_config().max_open:
         raise HTTPException(status_code=409, detail=TOO_MANY)
+    settings, name = config.load_config(), body.name.strip()
     session_id = str(uuid.uuid4())
-    await create_session(CreateSessionRequest(session_id=session_id, title=f"协助：{body.name.strip()}", privacy=PrivacyRequest(enabled=True)), user_id)
-    assist, code = await asyncio.to_thread(store.create, body.name.strip(), body.operator.strip(), body.minutes, session_id, body.device_id)
+    await create_session(CreateSessionRequest(session_id=session_id, title=f"协助：{name}" if name else UNTITLED, privacy=PrivacyRequest(enabled=True)), user_id)
+    assist, _code = await asyncio.to_thread(store.create, name, body.operator.strip() or settings.shown_operator(), body.minutes, session_id, body.device_id)
     program.warm()
-    site = config.load_config().site_url or body.origin.rstrip("/")
-    return {**_shown(assist), "code": show_code(code), "invite": invite(site, code)}
+    return {**_shown(assist), **_pairing(assist, body.origin)}
 
 
 @router.get("/api/v1/remote-assist/{assist_id}")
-def show_assist(assist_id: str, _: bool = Depends(require_auth)):
-    return {**_shown(_found(assist_id)), "ops": store.ops(assist_id)}
+def show_assist(assist_id: str, origin: str = "", _: bool = Depends(require_auth)):
+    assist = _found(assist_id)
+    return {**_shown(assist), **_pairing(assist, origin), "ops": store.ops(assist_id)}
 
 
 @router.post("/api/v1/remote-assist/{assist_id}/end")
 async def end_assist(assist_id: str, _: bool = Depends(require_auth)):
     await asyncio.to_thread(_found, assist_id)
     await broker.end(assist_id, "协助人结束了")
-    return await asyncio.to_thread(show_assist, assist_id, True)
+    return await asyncio.to_thread(show_assist, assist_id, "", True)
 
 
 @router.delete("/api/v1/remote-assist/{assist_id}")
@@ -319,6 +348,18 @@ async def download_program(request: Request):
     return reply
 
 
+_PAGE = Path(__file__).with_name("start.html").read_bytes()
+_SCRIPT = base64.b64encode(hashlib.sha256(_PAGE.split(b"<script>")[1].split(b"</script>")[0]).digest()).decode()
+
+
+@client.get(f"{DOWNLOAD}/start")
+async def start_page():
+    """发给电脑主人的页面：自动下载，写着怎么打开。每次都一样，配对码在地址的 # 后面，只有对方的浏览器看得到。"""
+    return Response(_PAGE, media_type="text/html; charset=utf-8", headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": f"default-src 'none'; script-src 'sha256-{_SCRIPT}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
+
+
 class Look(BaseModel):
     v: int = 1
     tag: str = Field("", max_length=32)
@@ -488,6 +529,7 @@ async def client_join(request: Request):
     broker.set_allow(assist["id"], said.allow)
     broker.touch(assist["id"])
     logger.info("[远程协助] %s 连上了", assist["id"])
+    await _retitle(assist)
     notify.joined(assist["id"])
     return {"pub": ours, "box": seal.Box(seal.sub(link, "joined")).close_json("joined", {
         "sid": sid, "seconds_left": max(0, int(assist["ends_at"] - time.time())), "consent_seconds": broker.CONSENT_SECONDS})}

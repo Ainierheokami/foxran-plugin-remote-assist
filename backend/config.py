@@ -36,6 +36,9 @@ class RemoteAssistConfig(BaseModel):
     downloads_at_once: int = 30
     screenshots_mb: int = 2048
 
+    def shown_operator(self) -> str:
+        return self.operator or "Foxran 助手"
+
 
 _read: Optional[tuple[tuple, RemoteAssistConfig]] = None
 

@@ -12,6 +12,7 @@ export interface Assist {
   id: string; name: string; operator: string; minutes: number; session_id: string; device_id: string; allow: Record<string, Level> | null
   state: 'waiting' | 'connected' | 'ended'; online: boolean; info: Record<string, string>
   created_at: number; code_expires: number; connected_at: number | null; ends_at: number | null; ended_at: number | null; end_reason: string
+  code?: string; link?: string; invite?: string  // 还没连上时才有
   ops?: AssistOp[]; live: AssistLive | null
 }
 
@@ -36,11 +37,11 @@ export async function renameDevice(id: string, name: string) {
 export async function deleteDevice(id: string) {
   await api.delete(`/v1/remote-assist/devices/${id}`)
 }
-export async function createAssist(body: { name: string; operator: string; minutes: number; device_id: string; origin: string }): Promise<Assist & { code: string; invite: string }> {
+export async function createAssist(body: { name: string; minutes: number; device_id: string; origin: string }): Promise<Assist> {
   return (await api.post('/v1/remote-assist', body)).data
 }
 export async function getAssist(id: string): Promise<Assist> {
-  return (await api.get(`/v1/remote-assist/${id}`)).data
+  return (await api.get(`/v1/remote-assist/${id}`, { params: { origin: window.location.origin } })).data
 }
 export async function endAssist(id: string): Promise<Assist> {
   return (await api.post(`/v1/remote-assist/${id}/end`)).data

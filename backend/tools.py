@@ -20,8 +20,8 @@ class RemoteComputerInput(ToolInputSchema):
     action: Literal["start", "end", "query", "list_dir", "read_file", "screenshot", "windows", "run", "write_file", "request", "history"] = Field(
         ..., description="start 发起一次协助；end 结束；query 查一项现成的信息；list_dir、read_file 看文件；screenshot 截屏；windows 列出屏幕和开着的窗口；"
                          "run 执行命令；write_file 写文件；request 请对方放开几项权限；history 看以前协助这台电脑时每一步做了什么。")
-    computer: str = Field("", max_length=40, description="start 必填：这是谁的电脑，如「王先生的电脑」。")
-    operator: str = Field("", max_length=30, description="start 可选：给对方看的协助人名字，不写就用设置里的或发起人的名字。")
+    computer: str = Field("", max_length=40, description="start 可选：这是谁的电脑，如「王先生的电脑」。不知道就不写，连上后自动用对方的电脑名。")
+    operator: str = Field("", max_length=30, description="start 可选：给对方看的协助人名字，一般不写，用设置里的。")
     minutes: Optional[int] = Field(None, ge=config.MIN_MINUTES, le=config.MAX_MINUTES, description="start 可选：最长多少分钟。")
     want: List[Literal["folder", "screenshot", "run", "write_file", "control"]] = Field(
         default_factory=list, description="request 必填：要哪几项。folder 看文件，screenshot 看屏幕，run 运行命令，write_file 改文件，control 操作键盘鼠标。只要这次真用得上的。")
@@ -64,8 +64,6 @@ class RemoteComputerTool(BaseTool):
         if not is_superadmin(session_ctx):
             return ToolResult(self.name, False, error=refuse(session_ctx, "只有超管可以发起远程协助、操作对方的电脑。"))
         if action == "start":
-            if not computer.strip():
-                return ToolResult(self.name, False, error="要写 computer：这是谁的电脑。")
             try:
                 return ToolResult(self.name, True, await chat.start(session_ctx, computer, minutes or 0, operator))
             except chat.CannotStart as exc:

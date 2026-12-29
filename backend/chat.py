@@ -79,7 +79,7 @@ async def _hand_over(session: Any, name: str, text: str) -> None:
     from app.outbound.reply import send_reply
 
     core = session.core
-    await send_reply(core, MessageChain([f"「{name}」的远程协助建好了，把下面这段整段转给电脑主人："]))
+    await send_reply(core, MessageChain([f"{f'「{name}」的' if name else ''}远程协助建好了，把下面这段整段转给电脑主人："]))
     # 带配对码的这段只发出去，不写进聊天记录
     if not await core.sender.send_message(MessageChain([text])):
         raise RuntimeError("没有可用的发送通道")
@@ -109,10 +109,7 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
     site, problem = config.site()
     if problem:
         raise CannotStart(f"发不出下载链接。{problem}。")
-    notes = getattr(session_ctx, "session_notes", None) or {}
-    operator = (operator.strip() or settings.operator or str(notes.get("current_user_name") or "").strip())[:30]
-    if not operator:
-        raise CannotStart("要写 operator：对方会先看到是谁要连。")
+    operator = (operator.strip() or settings.shown_operator())[:30]
     before = await asyncio.to_thread(store.for_session, session_id)
     if before is not None and before["state"] == "connected":
         raise CannotStart(f"这个聊天正连着「{before['name']}」，要换一台先用 end 结束。")
