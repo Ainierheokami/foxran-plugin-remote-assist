@@ -348,7 +348,8 @@ async def download_program(request: Request):
     return reply
 
 
-_PAGE = Path(__file__).with_name("start.html").read_bytes()
+# Windows 上 git 会换成 CRLF，浏览器却按 LF 算脚本的校验值，不统一就会被自己的 CSP 拦住
+_PAGE = Path(__file__).with_name("start.html").read_bytes().replace(b"\r\n", b"\n")
 _SCRIPT = base64.b64encode(hashlib.sha256(_PAGE.split(b"<script>")[1].split(b"</script>")[0]).digest()).decode()
 
 

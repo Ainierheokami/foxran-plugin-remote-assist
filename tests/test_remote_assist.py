@@ -335,6 +335,7 @@ async def test_the_start_page_only_runs_its_own_script(web):
     got = await web.get(f"{api.DOWNLOAD}/start")
     script = got.text.split("<script>")[1].split("</script>")[0]
     policy = got.headers["content-security-policy"]
+    assert b"\r" not in got.content  # Windows 上检出来是 CRLF 也一样
     assert base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() in policy and "default-src 'none'" in policy
     assert got.headers["referrer-policy"] == "no-referrer" and "http" not in got.text.replace("http-equiv", "")
 
