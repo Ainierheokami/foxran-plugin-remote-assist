@@ -13,6 +13,7 @@
         </div>
       </div>
       <p v-if="error" role="alert" class="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{{ error }}</p>
+      <PermissionOverview ref="overview" @changed="refresh" />
       <p v-if="loaded && !assists.length && !devices.length && !guards.length" class="rounded-lg border border-dashed py-16 text-center text-sm text-muted-foreground">还没有协助。新建一个，把地址发给对方就能开始</p>
 
       <div v-else class="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_400px]">
@@ -122,6 +123,7 @@ import AssistCreate from './AssistCreate.vue'
 import DevicePanel from './DevicePanel.vue'
 import LiveView from './LiveView.vue'
 import PairCard from './PairCard.vue'
+import PermissionOverview from './PermissionOverview.vue'
 import SharePanel from './SharePanel.vue'
 import { failureReason, useRouter } from '../host'
 import { allowed, assistImage, assistReport, deleteAssist, did, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
@@ -132,6 +134,7 @@ const labels: Record<string, string> = { os: '系统', user: '当前账号', com
 const assists = ref<Assist[]>([])
 const devices = ref<AssistDevice[]>([])
 const guards = ref<AssistGuard[]>([])
+const overview = ref<InstanceType<typeof PermissionOverview>>()
 const releasing = ref('')
 const picked = ref('')
 const again = ref<{ device: AssistDevice; last?: Assist }>()
@@ -170,6 +173,7 @@ let waiting = false
 async function refresh() {
   const mine = ++asking
   waiting = true
+  void overview.value?.load()
   try {
     const list = await listAssists()
     if (mine !== asking) return

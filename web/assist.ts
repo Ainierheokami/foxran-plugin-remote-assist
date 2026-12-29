@@ -22,6 +22,14 @@ export interface Assist {
 export interface AssistShare { id: number; kind: 'person' | 'group'; platform: string; target: string; name: string; level: 'watch' | 'operate'; by: string; created_at: number }
 export const shareLevels: Record<AssistShare['level'], string> = { operate: '能操作', watch: '只能看' }
 
+/** 谁能用哪台设备，一次给全。 */
+export type LocalUse = 'admin' | 'listed' | 'anyone'
+export interface Overview {
+  devices: { id: string; name: string; state: 'waiting' | 'connected'; online: boolean; owner: { name: string; account: string; note: string }; shares: AssistShare[]; using: { who: string; doing: string }[] }[]
+  local: { on: boolean; use: LocalUse; people: string[] }
+  chat: { start: 'off' | LocalUse; people: string[] }
+}
+
 /** 正在进行的实时画面：agent 在操控（control），或只是网页、本机程序在看（watch）。 */
 export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' | 'program'; who: string }
 
@@ -36,6 +44,15 @@ export async function releaseGuard(session: string) {
 }
 export async function listAssists(): Promise<{ assists: Assist[]; devices: AssistDevice[]; guards: AssistGuard[] }> {
   return (await api.get('/v1/remote-assist')).data
+}
+export async function getOverview(): Promise<Overview> {
+  return (await api.get('/v1/remote-assist/overview')).data
+}
+/** 只改谁能用这台服务器上的 GameSight。先读最新的设置，别的照原样存回去。 */
+export async function saveLocalUse(use: LocalUse, people: string[]) {
+  const url = '/v1/plugins/remote_assist/config'
+  const { config } = (await api.get(url)).data
+  await api.post(url, { config: { ...config, local_use: use, local_people: people } })
 }
 export async function renameDevice(id: string, name: string) {
   await api.patch(`/v1/remote-assist/devices/${id}`, { name })

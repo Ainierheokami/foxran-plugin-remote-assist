@@ -53,9 +53,25 @@ class Grant:
         return self.name if self.share_id else ""
 
 
-def owner_name(assist: Dict[str, Any]) -> str:
-    starter = store.starter(assist["id"])
+def owner_name(assist: Dict[str, Any], starter: Optional[Dict[str, Any]] = None) -> str:
+    if starter is None:
+        starter = store.starter(assist["id"])
     return plain(starter.get("user_name") or starter.get("user_id"), 30) or "网页上的协助人"
+
+
+def owner(assist: Dict[str, Any], starter: Dict[str, Any]) -> Dict[str, str]:
+    """主人是谁、在哪用；现在用不了的，note 里写原因。给网页的总览看。"""
+    platform, user_id = store.account(starter)
+    said = {"name": owner_name(assist, starter), "account": f"{platform}:{user_id}" if platform and user_id else ""}
+    if not said["account"]:
+        return {**said, "note": "在网页的对话里用"}
+    saved = starter["conversation"]
+    if saved.get("scope") != "private":
+        return {**said, "note": "设置改成了只听发起的人，这次用不了了，要结束后重新发起" if config.load_config().owner_only else f"在群 {saved.get('id')} 里用，那里的超管都能指挥"}
+    from app.inbound.events import ConversationRef
+
+    turn = Turn(assist["session_id"], platform, ConversationRef(**saved), people=(user_id,), current=user_id, spoke=True)
+    return {**said, "note": rules.not_theirs(assist, turn) or "在和她的私聊里用"}
 
 
 def own(turn: Turn) -> tuple[Optional[Grant], str]:

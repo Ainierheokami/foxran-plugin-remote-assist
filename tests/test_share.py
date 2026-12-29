@@ -309,6 +309,76 @@ async def test_the_page(shared):
     assert (await shared.web.get(f"{PAGE}/{made['id']}")).json()["owner"] == "网页上的协助人"
 
 
+async def overview(shared):
+    got = await shared.web.get(f"{PAGE}/overview")
+    assert got.status_code == 200, got.text
+    return got.json()
+
+
+async def test_the_overview(shared):
+    made = (await shared.web.post(PAGE, json={"name": "网页的"})).json()
+    ended = (await shared.web.post(PAGE, json={"name": "结束的"})).json()
+    await shared.web.post(f"{PAGE}/{ended['id']}/end")
+    given = await shared.give("100", kind="group", level="watch")
+    settings(chat_start="listed", chat_people=["onebot:7"], local_use="listed", local_people=["onebot:8"], feed_token="secret-token")
+    page = await overview(shared)
+    chat, web = page["devices"]  # 连着的在前，结束的不在
+    assert (chat["id"], chat["online"], chat["shares"], chat["using"]) == (shared.id, True, [given], [])
+    assert chat["owner"] == {"name": "人7", "account": "onebot:7", "note": "在和她的私聊里用"}
+    assert (web["id"], web["state"], web["shares"]) == (made["id"], "waiting", []) and web["owner"]["note"] == "在网页的对话里用"
+    assert page["local"] == {"on": False, "use": "listed", "people": ["onebot:8"]} and page["chat"] == {"start": "listed", "people": ["onebot:7"]}
+    assert "secret-token" not in str(page)
+    await shared.back(given)
+    assert (await overview(shared))["devices"][0]["shares"] == []
+
+
+async def test_the_overview_says_who_is_using_it(shared, monkeypatch):
+    from remote_assist_plugin_under_test.backend import feed, live
+
+    given = await shared.give("8")
+    for ctx, who, name in ((shared.other, "8", "人8"), (shared.mine, "7", "人7")):
+        asking = asyncio.create_task(do(action="query", name="system", session_ctx=tell(ctx, who)))
+        while not any(op["state"] in store.OPEN for op in store.ops(shared.id)):
+            await asyncio.sleep(0.01)
+        [using] = (await overview(shared))["devices"][0]["using"]
+        assert using["who"] == name and using["doing"].startswith("正在做：")
+        await answer(shared.web, shared.side, state="done", text="好了")
+        await asking
+    by = shares.Grant(shared.assist, "x", share_id=given["id"], name="人8")
+    now = SimpleNamespace(purpose="control", state="ready", by=by, id="l", doing="", paused="", control=True)
+    monkeypatch.setitem(live._lives, shared.id, now)
+    assert (await overview(shared))["devices"][0]["using"] == [{"who": "人8", "doing": "正在操控"}]
+    now.purpose, now.by, now.state = "watch", None, "asking"
+    watched = feed._Feed()
+    watched.wants, watched.by = {feed.PAGE: None, feed.LOCAL: None}, by
+    monkeypatch.setitem(feed._feeds, shared.id, watched)
+    assert [item["who"] for item in feed.using(shared.id)] == ["网页", "人8"] and all("等对方同意" in item["doing"] for item in feed.using(shared.id))
+
+
+async def test_the_overview_says_when_the_owner_cannot(web, place):  # noqa: F811
+    settings(chat_start="admin")
+    await connected(web, place, "42")
+    note = lambda: web.get(f"{PAGE}/overview")  # noqa: E731
+    assert (await note()).json()["devices"][0]["owner"]["note"] == "在和她的私聊里用"
+    place.admins.discard("42")
+    assert "不是超管" in (await note()).json()["devices"][0]["owner"]["note"]
+
+
+@pytest.mark.parametrize("owner_only,note", [(True, "重新发起"), (False, "在群 100 里用")])
+async def test_the_overview_of_one_left_in_a_group(web, place, owner_only, note):  # noqa: F811
+    settings(owner_only=owner_only)
+    store.create("甲", "小林", 60, "群会话", starter={"user_id": "42", "user_name": "人42", "admin": True, "conversation": {"platform": "onebot", "scope": "group", "id": "100"}})
+    [row] = (await web.get(f"{PAGE}/overview")).json()["devices"]
+    assert note in row["owner"]["note"] and row["owner"]["account"] == "onebot:42"
+
+
+async def test_the_overview_needs_a_login(web):
+    from app.api.endpoints.auth import require_auth
+
+    del web.app.dependency_overrides[require_auth]
+    assert (await web.get(f"{PAGE}/overview")).status_code in (401, 403)
+
+
 async def test_sharing_from_the_web_chat(shared):
     """网页里新建的，在网页聊天里让她分享：平台要写清。"""
     made = (await shared.web.post(PAGE, json={"name": "甲"})).json()

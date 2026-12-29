@@ -402,6 +402,17 @@ def shares(assist_id: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in db.execute("SELECT * FROM shares WHERE assist_id=? ORDER BY id", (assist_id,))]
 
 
+def overview() -> List[Dict[str, Any]]:
+    """没结束的每一次：协助、谁在哪发起的、分享给了谁、正排着和正在做的。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        rows = db.execute("SELECT * FROM assists WHERE state!='ended' ORDER BY state, created_at DESC").fetchall()
+        given = [dict(row) for row in db.execute("SELECT * FROM shares ORDER BY id")]
+        doing = [dict(row) for row in db.execute("SELECT assist_id, who, title FROM ops WHERE state IN ('queued','sent') ORDER BY created_at, rowid")]
+    return [{"assist": _assist(row), "starter": _starter(row), "shares": [item for item in given if item["assist_id"] == row["id"]],
+             "doing": [item for item in doing if item["assist_id"] == row["id"]]} for row in rows]
+
+
 def live_shares() -> List[tuple[Dict[str, Any], Dict[str, Any]]]:
     """连着的协助里所有的分享：(分享, 协助)。"""
     with _lock, closing(_connect()) as db, db:
