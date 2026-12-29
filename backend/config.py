@@ -27,8 +27,9 @@ LIMITS: Dict[str, tuple[str, int, int]] = {
 }
 
 
-# 聊天里发起的协助能用的几项，和对方程序里的权限同名
-KINDS = ("folder", "screenshot", "run", "write_file", "control")
+# 对方能给的几项权限，也是聊天里发起的协助能勾的几项
+ALLOW = {"folder": "看文件夹和文件", "screenshot": "看屏幕", "run": "运行命令", "write_file": "改文件", "control": "操作键盘鼠标"}
+KINDS = tuple(ALLOW)
 
 
 class RemoteAssistConfig(BaseModel):
@@ -72,8 +73,9 @@ def load_config() -> RemoteAssistConfig:
         try:
             _read = (key, validate(load_yaml_file(path) or {}))
         except Exception as exc:
-            logger.warning("读取 %s 失败，用默认值：%s", path, exc)
-            _read = (key, RemoteAssistConfig())
+            # 手改写错了不能反而放宽：聊天里发起的全关，别的用默认值
+            logger.warning("读取 %s 失败，聊天里发起的协助先全关掉，别的用默认值：%s", path, exc)
+            _read = (key, RemoteAssistConfig(chat_start="off", chat_kinds=[]))
     return _read[1].model_copy()
 
 

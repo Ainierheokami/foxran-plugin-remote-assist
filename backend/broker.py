@@ -1,7 +1,7 @@
 """把要做的事交给客户电脑、等结果回来。对方用 HTTP 长轮询取，所以它在内网也行。
 
-权限只由对方在客户端定：每次 poll 都带着最新的 allow，这里记下来给人和模型看，也省得把注定被拒的事交过去。
-真正的关卡在客户端，它每次执行前自己判断。
+权限由对方在客户端定：每次 poll 都带着最新的 allow，这里记下来给人和模型看，也省得把注定被拒的事交过去。
+这一道真正的关卡在客户端，它每次执行前自己判断。聊天里发起的还要过设置那一道（rules.py），在这里拦。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from PIL import Image
 
 from app.logger import setup_logger
 
-from . import config, guard, limits, store
+from . import config, guard, limits, rules, store
 
 logger = setup_logger(__name__)
 
@@ -38,7 +38,7 @@ QUERIES = {
     "network": "查看网络设置", "printers": "查看打印机和打印任务", "events": "查看最近的系统错误", "software": "查看装了哪些软件",
 }
 # 对方能给的几项权限
-ALLOW = {"folder": "看文件夹和文件", "screenshot": "看屏幕", "run": "运行命令", "write_file": "改文件", "control": "操作键盘鼠标"}
+ALLOW = config.ALLOW
 LEVELS = {"always": "不用再问", "ask": "每次问对方", "never": "没给"}
 # 种类 -> (参数, 要哪项权限；None 是不用权限)
 KINDS: Dict[str, tuple[Dict[str, type], Optional[str]]] = {
@@ -105,6 +105,17 @@ def allowed_text(given: Dict[str, str]) -> str:
     return "；".join(f"{LEVELS[level]}：{'、'.join(names)}" for level in LEVELS if (names := [ALLOW[kind] for kind in ALLOW if given.get(kind) == level]))
 
 
+def usable_text(assist: Dict[str, Any], given: Dict[str, str]) -> str:
+    """对方给的里面真能用的，加上设置不让用的。"""
+    return "。".join(filter(None, (allowed_text({kind: level for kind, level in given.items() if not rules.refused(assist, kind)}), off_text(assist))))
+
+
+def off_text(assist: Dict[str, Any]) -> str:
+    """设置里不让这次协助用的几项；都能用就是空的。"""
+    off = [name for kind, name in ALLOW.items() if rules.refused(assist, kind)]
+    return f"设置里不让用：{'、'.join(off)}。这几项对方给了也用不了，别去请对方" if off else ""
+
+
 # ---- 画面选择 ----
 
 _VIEW: Dict[str, tuple[Dict[str, Any], tuple[str, ...]]] = {  # 种类 -> (能带的, 必须带的)
@@ -159,6 +170,9 @@ def check(assist: Dict[str, Any], kind: str, args: Dict[str, Any], reason: str) 
         raise ValueError(f"want 从这几项里选：{'、'.join(ALLOW)}")
     if kind in (*CHANGES, "request") and not reason.strip():
         raise ValueError("要写 reason：对方会看着它决定同不同意")
+    for item in args["want"] if kind == "request" else filter(None, [permission]):
+        if why := rules.refused(assist, item):
+            raise ValueError(why)
     if permission and online(assist) and allow(assist["id"])[permission] == "never":
         raise ValueError(f"对方没有给「{ALLOW[permission]}」这项权限，只有对方自己能放开。真需要的话，用 request 去请（want 写 {permission}，reason 写清为什么），对方同意了再做")
 
@@ -217,6 +231,12 @@ def _live_due(assist_id: str) -> tuple[Optional[Dict[str, Any]], float]:
     return live, 0.0
 
 
+def _now_off(assist_id: str, kind: str) -> bool:
+    """这种操作现在的设置还让不让做。"""
+    permission, assist = KINDS[kind][1] if kind in KINDS else None, store.get(assist_id)
+    return bool(permission and assist and rules.refused(assist, permission))
+
+
 async def poll(assist_id: str, have: List[str], seconds: Optional[float] = None) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """客户端来问有没有事做，返回（要做的事, 要开的实时操控）；都没有就挂着等一会儿。
 
@@ -231,6 +251,11 @@ async def poll(assist_id: str, have: List[str], seconds: Optional[float] = None)
         found = await asyncio.to_thread(store.next_op, assist_id, have)
         if _polls.get(assist_id) != mine:  # 刚取到的那件会再发给新的那个
             return None, None
+        if found is not None and await asyncio.to_thread(_now_off, assist_id, found["kind"]):  # 排着队的时候设置收紧了
+            await asyncio.to_thread(store.finish_op, found["id"], assist_id, "failed", "设置刚改了，这一步没有做")
+            if waiting := _waiting.get(found["id"]):
+                waiting.set()
+            continue
         live, again = _live_due(assist_id)
         left = until - time.monotonic()
         if found is not None or live is not None or left <= 0:
@@ -282,6 +307,8 @@ async def finish(assist_id: str, op_id: str, state: str, text: str = "", image: 
         return False
     if image and found["kind"] != "screenshot":
         raise ValueError("这件事不该有图片")
+    if state != "refused" and await asyncio.to_thread(_now_off, assist_id, found["kind"]):  # 做的时候设置收紧了：内容不给她，也不留
+        text, image = "设置刚改了，这一步的结果没有给" + ("。对方的电脑上可能已经做了" if found["kind"] in CHANGES else ""), ""
     if found["kind"] == "request" and state == "done":
         try:
             given = limits.read_json(text)
