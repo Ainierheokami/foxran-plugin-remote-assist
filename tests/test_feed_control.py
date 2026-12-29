@@ -400,6 +400,23 @@ async def test_turning_the_setting_off(game):
     assert "没有打开" in (await game.finished())[-1]["text"]
 
 
+async def test_rules_for_assists_started_in_chat(game, web, monkeypatch):
+    monkeypatch.setattr(feed.rules, "from_chat", lambda assist: True)
+
+    async def let(*kinds):
+        shown = (await web.get("/api/v1/plugins/remote_assist/config")).json()["config"]
+        assert (await web.post("/api/v1/plugins/remote_assist/config", json={"config": {**shown, "chat_kinds": kinds}})).status_code == 200
+
+    await let("screenshot")
+    got = await game.local("control", id=game.id, window=WINDOW["id"], title="清体力")
+    assert got.status_code == 409 and "操作键盘鼠标" in got.json()["detail"] and not game.asked()
+    await let("screenshot", "control")
+    now = await game.play()
+    await let("screenshot")  # 正在操作时收紧，存的时候就停
+    assert now.state == "ended" and "改了设置" in (await game.act(press())).json()["detail"]
+    assert "改了设置" in (await game.finished())[-1]["text"]
+
+
 @pytest.mark.parametrize("answer", ["ready", "silent"])
 @pytest.mark.parametrize("how", ["assist ends", "plugin off"])
 async def test_everything_ends(game, web, answer, how):

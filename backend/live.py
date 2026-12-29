@@ -23,7 +23,7 @@ from fastapi import APIRouter, WebSocket
 
 from app.logger import setup_logger
 
-from . import broker, limits, seal, store
+from . import broker, limits, rules, seal, store
 
 logger = setup_logger(__name__)
 router = APIRouter(tags=["远程协助"])
@@ -302,6 +302,7 @@ class Live:
         self.control = control
         self.purpose = purpose  # control 是 agent 开的；watch 是只看的，program 是本机程序在操作，这两种什么时候停由 feed.py 管
         self.only = only  # 只能操作这一个窗口，由对方的程序强制
+        self.no_control = ""  # 设置里不让动键鼠时的原因
         self.title = title
         self.state = "calling"  # calling 等客户端来连 / asking 等对方同意 / ready / lost 断线 / ended
         self.paused = ""
@@ -397,7 +398,7 @@ class Live:
         """发出去就回来，结果在返回的 Future 里；它一定会有结果，不会一直挂着。"""
         link = self._ready()
         if not self.control:
-            raise LiveError("这一场对方只让看，没让动键盘鼠标")
+            raise LiveError(self.no_control or "这一场对方只让看，没让动键盘鼠标")
         if self.paused:
             raise LiveError(PAUSED[self.paused])
         now = time.monotonic()
@@ -596,6 +597,14 @@ class Live:
                 continue
             if assist is None or assist["state"] != "connected":
                 self._end((assist or {}).get("end_reason") or "协助已经结束")
+            else:
+                self.follow_rules(assist)
+
+    def follow_rules(self, assist: Dict[str, Any]) -> None:
+        """设置收紧了就停。不悄悄降成只看：对方的状态条上还写着在操作，和实际对不上。要接着看就重新开一场。"""
+        for kind in ("screenshot", *(["control"] if self.control else [])):
+            if rules.refused(assist, kind):
+                self._end(f"协助人改了设置，不能再{broker.ALLOW[kind]}")  # 对方也会看到这句
 
     # -- 连接 --
 
@@ -775,6 +784,13 @@ def live_for(assist_id: str) -> Optional[Dict[str, Any]]:
     return {"id": live.id} if live is not None and live.state in ("calling", "lost") else None
 
 
+async def follow_rules() -> None:
+    """设置刚改过：正在进行的都马上照新的来。直接改文件的，_watch 几秒内也会看到。"""
+    for live in list(_lives.values()):
+        if assist := await asyncio.to_thread(store.get, live.assist_id):
+            live.follow_rules(assist)
+
+
 def end_for(assist_id: str, reason: str) -> None:
     """协助结束时叫停。没有在操控就什么都不做。"""
     if live := _lives.get(assist_id):
@@ -795,7 +811,7 @@ async def shutdown() -> None:
 
 
 async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control", only: str = "") -> Live:
-    """开一场，等到对方同意、第一张画面到了才返回。"""
+    """开一场，等到对方同意、第一张画面到了才返回。设置里不让动键鼠的，开成只看的，和对方只让看一样。"""
     view = check_view(view)
     if assist["state"] != "connected":
         raise LiveError("协助已经结束，或者对方还没连上")
@@ -804,12 +820,17 @@ async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, c
         raise LiveError(PROGRAM_BUSY if before.purpose == "program" else "这次协助已经有一场实时操控在进行")
     if not broker.online(assist):
         raise LiveError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
+    if why := rules.refused(assist, "screenshot"):
+        raise LiveError(why)
+    no_control = rules.refused(assist, "control")
     if broker.allow(assist["id"])["screenshot"] == "never":
-        raise LiveError("对方没有给看屏幕的权限，只有对方自己能放开。真需要就用 remote_computer 的 request 去请（want 写 screenshot，要操作再加 control）")
+        more = "" if no_control else "，要操作再加 control"
+        raise LiveError(f"对方没有给看屏幕的权限，只有对方自己能放开。真需要就用 remote_computer 的 request 去请（want 写 screenshot{more}）")
     if before is not None:  # 从这里到登记新的之间不能有 await，不然别人会插进来
         before.replaced = True
         before.stop("协助人要开始操控，换成新的一场")
-    live = _lives[assist["id"]] = Live(assist["id"], view, control, " ".join(title.split())[:80], purpose, only)
+    live = _lives[assist["id"]] = Live(assist["id"], view, control and not no_control, " ".join(title.split())[:80], purpose, only)
+    live.no_control = no_control
     broker.wake(assist["id"])
     try:
         if not await live._until(lambda: live.state != "calling", CALL_SECONDS):

@@ -67,7 +67,7 @@
             <template v-for="(value, key) in detail.info" :key="key"><dt class="text-muted-foreground">{{ labels[key] || key }}</dt><dd class="break-all">{{ value }}</dd></template>
           </dl>
           <PairCard v-if="detail.state === 'waiting'" :assist="detail" :now="now" />
-          <LiveView v-if="detail.live" :key="detail.live.id" :assist="detail.id" :live="detail.live" @changed="refresh" />
+          <LiveView v-if="detail.state === 'connected'" :key="detail.id" :assist="detail" @changed="refresh" />
           <div v-if="detail.state === 'connected'">
             <h3 class="mb-2 text-sm font-medium">对方现在给的权限</h3>
             <dl v-if="detail.allow" class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
@@ -158,25 +158,32 @@ const ago = (time: number) => {
 const clock = (time: number) => new Date(time * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const tone = (op: AssistOp) => op.state === 'done' ? 'text-green-600' : ['failed', 'refused'].includes(op.state) ? 'text-destructive' : ['queued', 'sent'].includes(op.state) ? 'text-amber-600' : 'text-muted-foreground'
 function describe(item: Assist) {
-  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? '已连接 · 正在操控' : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
+  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? `已连接 · ${{ watch: '正在看画面', control: '正在操控', program: '程序在操作' }[item.live.purpose]}` : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
   return [state, item.info.os].filter(Boolean).join(' · ')
 }
 
+let asking = 0  // 只认最后一次读的：晚到的旧结果会盖掉刚做的事
+let waiting = false
 async function refresh() {
+  const mine = ++asking
+  waiting = true
   try {
     const list = await listAssists()
+    if (mine !== asking) return
     assists.value = list.assists
     devices.value = list.devices
     guards.value = list.guards
     const id = current.value
     if (id) {
       const found = await getAssist(id)
+      if (mine !== asking) return
       if (current.value === id) detail.value = found
     }
     error.value = ''
   } catch (err) {
-    error.value = failureReason(err, '读不到协助列表')
+    if (mine === asking) error.value = failureReason(err, '读不到协助列表')
   } finally {
+    if (mine === asking) waiting = false
     loaded.value = true
   }
 }
@@ -260,7 +267,7 @@ onMounted(() => {
   void refresh()
   timer = window.setInterval(() => {
     now.value = Date.now() / 1000
-    if (++ticks % 3 === 0 && !document.hidden) void refresh()
+    if (++ticks % 3 === 0 && !document.hidden && !waiting) void refresh()
   }, 1000)
 })
 onBeforeUnmount(() => {

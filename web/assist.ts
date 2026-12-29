@@ -14,10 +14,11 @@ export interface Assist {
   created_at: number; code_expires: number; connected_at: number | null; ends_at: number | null; ended_at: number | null; end_reason: string
   code?: string; link?: string; invite?: string  // 还没连上时才有
   ops?: AssistOp[]; live: AssistLive | null
+  watch_error?: string  // 网页要看画面没要到的原因
 }
 
-/** 正在进行的实时操控。 */
-export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean }
+/** 正在进行的实时画面：agent 在操控（control），或只是网页、本机程序在看（watch）。 */
+export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' | 'program' }
 
 /** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
 export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
@@ -54,11 +55,18 @@ export async function assistImage(id: string, op: string): Promise<Blob> {
 }
 
 /** 对方屏幕现在的样子。after 是手上那张的编号，没变就等一会儿，等不到返回空。 */
-export async function liveFrame(id: string, after: number): Promise<{ image: Blob; frame: number; cursor?: [number, number] } | null> {
-  const got = await api.get(`/v1/remote-assist/${id}/live/frame`, { params: { after }, responseType: 'blob', timeout: 20000 })
+export async function liveFrame(id: string, after: number, signal: AbortSignal): Promise<{ image: Blob; frame: number; cursor?: [number, number] } | null> {
+  const got = await api.get(`/v1/remote-assist/${id}/live/frame`, { params: { after }, responseType: 'blob', timeout: 20000, signal })
   if (got.status === 204) return null
   const at = String(got.headers['x-cursor'] || '').split(',').map(Number)
   return { image: got.data, frame: Number(got.headers['x-frame']), cursor: at.length === 2 ? [at[0], at[1]] : undefined }
+}
+/** 向对方要画面看。马上返回，不等对方同意；没要到的原因之后在 watch_error 里。 */
+export async function watchLive(id: string) {
+  await api.post(`/v1/remote-assist/${id}/live/watch`)
+}
+export async function leaveLive(id: string) {
+  await api.delete(`/v1/remote-assist/${id}/live/watch`)
 }
 export async function stopLive(id: string) {
   await api.post(`/v1/remote-assist/${id}/live/stop`)

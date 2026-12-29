@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from app.logger import setup_logger
 
-from . import broker, config, store
+from . import broker, config, rules, store
 from . import live as realtime
 from .live import Done, Live, LiveError
 
@@ -85,6 +85,8 @@ def _refusal(assist: Dict[str, Any]) -> str:
         return "协助已经结束，或者对方还没连上"
     if not broker.online(assist):
         return "对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）"
+    if why := rules.refused(assist, "screenshot"):
+        return why
     if broker.allow(assist["id"])["screenshot"] == "never":
         return "对方没有给看屏幕的权限，只有对方自己能放开"
     return ""
@@ -277,19 +279,15 @@ class _Job:
 _jobs: Dict[str, _Job] = {}
 
 
-def _no_control(assist: Dict[str, Any]) -> str:
-    """能不能操作，不能就说原因。开始前问一次，进行中每秒再问，设置改了马上停。"""
+def _switched_off() -> bool:
     settings = config.load_config()
-    if not (settings.feed_enabled and settings.feed_control):
-        return NOT_OPEN
-    # 合并时接上聊天里发起的限制：return rules.refused(assist, "control")
-    return ""
+    return not (settings.feed_enabled and settings.feed_control)
 
 
 async def control(assist: Dict[str, Any], window: str, title: str) -> None:
     """要操作一个窗口。马上返回，不等对方同意；不能开就抛 LiveError。只看的那场会被顶掉。"""
     assist_id, now, job = assist["id"], realtime.current(assist["id"]), _jobs.get(assist["id"])
-    if why := _no_control(assist) or _refusal(assist):
+    if why := (NOT_OPEN if _switched_off() else "") or _refusal(assist) or rules.refused(assist, "control"):
         raise LiveError(why)
     if broker.allow(assist_id)["control"] == "never":
         raise LiveError("对方没有给操作键盘鼠标的权限，只有对方自己能放开")
@@ -332,8 +330,8 @@ async def _operate(assist: Dict[str, Any], job: _Job, view: Dict[str, Any], titl
         job.live, started, job.seen = live, True, time.monotonic()  # 等对方点同意的时间不算没人用
         await _record(assist_id, "GameSight 开始操作", asked, "done")
         while True:
-            if why := _no_control(assist):
-                _halt(assist_id, why)
+            if _switched_off():  # 聊天里发起的那几项限制，live 自己会看
+                _halt(assist_id, NOT_OPEN)
             elif not job.doing and time.monotonic() - job.seen > KEEP_SECONDS:
                 _halt(assist_id, f"GameSight {KEEP_SECONDS:.0f} 秒没来取画面，也没有动作")
             await live.until(lambda: False, TICK_SECONDS)

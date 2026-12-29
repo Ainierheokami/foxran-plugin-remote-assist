@@ -21,7 +21,7 @@ from app.logger import setup_logger
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 
 from . import live as realtime
-from . import store
+from . import rules, store
 from .live import Frame, Live, LiveError
 
 logger = setup_logger(__name__)
@@ -212,14 +212,14 @@ class RemoteControlTool(BaseTool):
         blind = not await self._sees(ctx)
         if blind and not _reads_parts(assist):
             raise LiveError("现在用的聊天模型看不了图，对方的程序又是旧版、读不了控件，没法操作界面。请用户给这个会话换一个能看图的模型，或者请对方重新下载程序，或者改用 remote_computer 的命令。")
-        asked = {"control": True, "title": title.strip()[:80]}
+        asked = {"control": not rules.refused(assist, "control"), "title": title.strip()[:80]}
         try:
             live = await realtime.start(assist, view, True, title)
         except LiveError as exc:
             await self._record(assist["id"], "开始实时操控", asked, "refused" if isinstance(exc, realtime.Refused) else "failed", str(exc))
             raise LiveError(f"没开起来：{exc}。别接着再要，先在聊天里跟人说一声。") from exc
         await self._record(assist["id"], "开始实时操控", asked, "done")
-        only = "" if live.control else "对方只让看，没给键盘鼠标。真要操作的话先 stop，用 remote_computer 的 request 去请（want 写 control），同意了再 start。"
+        only = "" if live.control else f"这一场只能看。{live.no_control}。" if live.no_control else "对方只让看，没给键盘鼠标。真要操作的话先 stop，用 remote_computer 的 request 去请（want 写 control），同意了再 start。"
         if blind:
             only += "你现在用的模型看不了图，只能靠 parts 列出来的控件操作，读不到控件的程序就做不了，别猜坐标。\n"
         return f"开始了。{only}{_listing(live.screens, live.windows)}\n{await self._picture(live, await live.latest(), ctx, again=True)}"
