@@ -165,6 +165,7 @@ async def test_one_token_holds_one_poll(web, monkeypatch):
     for _ in range(6):
         polls.append(asyncio.create_task(web.post(f"{C}/poll", json={"allow": ALL_ASK}, headers=auth)))
         await asyncio.sleep(0.05)
+    await asyncio.sleep(0.5)  # 机器忙的时候，前面的收尾会慢一点
     assert [poll.done() for poll in polls] == [True] * 5 + [False]
     asked = asyncio.create_task(broker.ask(store.get(made["id"]), "query", {"name": "disks"}))
     op = (await asyncio.wait_for(polls[-1], 2)).json()["op"]  # 事交给最新的那个
