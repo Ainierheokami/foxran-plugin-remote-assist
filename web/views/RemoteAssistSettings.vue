@@ -33,15 +33,15 @@
               </div>
               <label class="flex items-start gap-2 text-sm"><input v-model="config.owner_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
                 <span>只听发起的人<span class="block text-xs text-muted-foreground">关掉后，别的超管也能让她操作；普通群友一直不行</span></span></label>
-              <div class="grid items-start gap-4 sm:grid-cols-2">
-                <label v-if="most" class="block space-y-1.5"><span class="text-sm font-medium">最多同时连几台电脑</span>
-                  <input v-model.number="config.max_connected" type="number" :min="most.min" :max="most.max" :class="field" @input="dirty = true" />
-                  <span class="block text-xs text-muted-foreground">{{ most.min }} 到 {{ most.max }}，网页上新建的也算</span></label>
-                <label class="block space-y-1.5"><span class="text-sm font-medium">最长多少分钟</span>
-                  <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
-                  <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
-              </div>
+              <label class="block space-y-1.5"><span class="text-sm font-medium">最长多少分钟</span>
+                <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
+                <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
             </fieldset>
+          </section>
+          <section v-if="most" :class="group">
+            <label class="block space-y-1.5"><span class="text-sm font-medium">最多同时连几台电脑</span>
+              <input v-model.number="config.max_connected" type="number" :min="most.min" :max="most.max" :class="field" @input="dirty = true" />
+              <span class="block text-xs text-muted-foreground">{{ most.min }} 到 {{ most.max }}，聊天里和网页上发起的一起算</span></label>
           </section>
         </div>
         <div class="min-w-0 space-y-4">
