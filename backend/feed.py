@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional, Set
 
 from app.logger import setup_logger
 
-from . import broker, config
+from . import broker, config, rules
 from . import live as realtime
 from .live import Live, LiveError
 
@@ -82,6 +82,8 @@ def _refusal(assist: Dict[str, Any]) -> str:
         return "协助已经结束，或者对方还没连上"
     if not broker.online(assist):
         return "对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）"
+    if why := rules.refused(assist, "screenshot"):
+        return why
     if broker.allow(assist["id"])["screenshot"] == "never":
         return "对方没有给看屏幕的权限，只有对方自己能放开"
     return ""

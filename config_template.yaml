@@ -10,10 +10,25 @@ operator: ""
 # 在聊天里发起、没说多久时，最长协助多少分钟。
 minutes: 120
 
+# 下面三项只管在聊天里发起的协助，网页里新建的不受限。改了马上生效，已经连着的也照新的来，只有 chat_start 不管已经发起的。
+
+# 谁能让她在聊天里发起：off 不许、admin 只有超管、anyone 所有人（配对码只私聊给本人）。
+chat_start: admin
+
+# 聊天里发起的协助能用哪些：folder 看文件、screenshot 看屏幕、run 运行命令、write_file 改文件、control 键盘鼠标。
+# 没写的，对方给了也用不了；写了的，还是要对方在自己电脑上同意
+chat_kinds: [folder, screenshot, run, write_file, control]
+
+# 只听发起的人。改成 false，别的超管也能指挥；普通群友一直不行
+owner_only: true
+
 # 下面几项防有人捣乱，平时不用改。
 
 # 同时最多几次协助（等着连接的也算）。
 max_open: 20
+
+# 同时最多连着几台电脑，网页新建的也算；满了，对方填对配对码也会先被挡住，过一会儿能用同一个码再连
+max_connected: 10
 
 # 每个来源（公网地址）十分钟能输错几次配对码。
 tries_per_source: 10

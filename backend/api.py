@@ -24,7 +24,7 @@ from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, Upd
 from app.conversation.store import get_history_store
 from app.logger import setup_logger
 
-from . import broker, config, feed, guard, limits, live, notify, program, seal, store
+from . import broker, config, feed, guard, limits, live, notify, program, rules, seal, store
 
 logger = setup_logger(__name__)
 
@@ -287,12 +287,13 @@ def get_config(_: bool = Depends(require_auth)):
 
 
 @router.post("/api/v1/plugins/remote_assist/config")
-def post_config(body: ConfigUpdate, _: bool = Depends(require_auth)):
+async def post_config(body: ConfigUpdate, _: bool = Depends(require_auth)):
     """令牌只能在下面那个接口里换，这里传什么都不算：不然开着的旧页面一保存，刚换掉的旧令牌又能用了。"""
     try:
-        config.save_config(config.validate({**body.config, "feed_token": config.load_config().feed_token}))
+        await asyncio.to_thread(config.save_config, config.validate({**body.config, "feed_token": config.load_config().feed_token}))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await live.follow_rules()
     return _config_payload(config.load_config())
 
 
@@ -462,7 +463,14 @@ async def _try_tag(who: str, tag: str, look: Any) -> Any:
     _may_guess(who)
     if who:
         _wrong.add(who)
-    found = await asyncio.to_thread(look) if store.could_be(tag) else None
+    try:
+        found = await asyncio.to_thread(look) if store.could_be(tag) else None
+    except store.Full:  # 码是对的，不算猜错
+        if who:
+            _wrong.give_back(who)
+        logger.warning("[远程协助] 连着的电脑到上限了，有一台没连上")
+        # 客户端不显示这里写的话，只认状态码：503 它会说“服务器正忙，过一会儿再试”，409 只会说“没有正常回应”
+        raise HTTPException(status_code=503, detail="现在连着的电脑已经到上限，过一会儿再试") from None
     if found is None:
         raise HTTPException(status_code=404, detail="配对码不对或已过期，请重新索取")
     if who:
@@ -553,7 +561,7 @@ async def client_join(request: Request):
         ours, link = seal.agree(found[1], body.pub)
         # notice 是服务器自己写的提醒，不收对方报来的
         info = {key[:30]: value[:200] for key, value in said.info.items() if key != "notice"}
-        joined = store.join(body.tag, link, info, said.device)
+        joined = store.join(body.tag, link, info, said.device, most=config.load_config().max_connected)
         return joined and (*joined, said, ours, link)
 
     try:
@@ -649,7 +657,7 @@ async def feed_list(request: Request):
 
     def source(item: Dict[str, Any]) -> Dict[str, Any]:
         now = live.current(item["id"])
-        return {"id": item["id"], "name": item["name"], "online": broker.online(item), "screen": broker.allow(item["id"])["screenshot"],
+        return {"id": item["id"], "name": item["name"], "online": broker.online(item), "screen": "never" if rules.refused(item, "screenshot") else broker.allow(item["id"])["screenshot"],
                 "live": {"state": now.state, "purpose": now.purpose} if now is not None else None, "error": feed.error(item["id"])}
 
     return {"sources": [source(item) for item in await asyncio.to_thread(store.list_assists) if item["state"] == "connected"]}

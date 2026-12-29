@@ -49,6 +49,10 @@ _ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''", "starter": "TEXT NOT NULL DEF
 _HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out", "code_key", "link", "link_n")
 
 
+class Full(Exception):
+    """配对码是对的，但连着的电脑到上限了。"""
+
+
 def folder(assist_id: str) -> Path:
     return paths.DATA_DIR / "remote_assist" / assist_id
 
@@ -97,7 +101,8 @@ def _assist(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     item = {key: row[key] for key in row.keys() if key not in _HIDDEN}
-    return {**item, "info": json.loads(item["info"])}
+    # 网页新建的不记 starter，聊天里发起的一定记。加这一列以前的记录也是空的，但那时的程序现在连不上，不会被当成网页的来用
+    return {**item, "info": json.loads(item["info"]), "from_chat": bool(row["starter"])}
 
 
 def _op(row: sqlite3.Row) -> Dict[str, Any]:
@@ -144,7 +149,7 @@ def create(name: str, operator: str, minutes: int, session_id: str, device_id: s
         _expire(db)
         db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter,code_key) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?,?)",
                    (assist_id, name, operator, minutes, session_id, now, tag, now + CODE_SECONDS, device_id,
-                    json.dumps(starter, ensure_ascii=False) if starter else "", key.hex()))
+                    "" if starter is None else json.dumps(starter, ensure_ascii=False), key.hex()))
         _remember(db, tag)
         still = {row[0] for row in db.execute("SELECT id FROM assists WHERE state='waiting'")}
         for gone in _codes.keys() - still:
@@ -239,11 +244,16 @@ def claim_drop(assist_id: str, seen: float, quiet: float) -> bool:
                                (now, assist_id, seen, now - quiet)).rowcount)
 
 
-def join(tag: str, link: bytes, info: Dict[str, Any], device_key: str = "") -> Optional[tuple[Dict[str, Any], str]]:
-    """客户点了同意。配对码用一次就作废，换成只属于这次连接的钥匙和编号。"""
+def join(tag: str, link: bytes, info: Dict[str, Any], device_key: str = "", *, most: int) -> Optional[tuple[Dict[str, Any], str]]:
+    """客户点了同意。配对码用一次就作废，换成只属于这次连接的钥匙和编号。
+
+    已经连着 most 台就 Full，配对码留着。断线重连用的是原来的编号，不经过这里。"""
     token, now = secrets.token_urlsafe(32), time.time()
     with _lock, closing(_connect()) as db, db:
         _expire(db)
+        if (db.execute("SELECT COUNT(*) FROM assists WHERE state='connected'").fetchone()[0] >= most
+                and db.execute("SELECT 1 FROM assists WHERE state='waiting' AND code_hash=?", (_hash(tag),)).fetchone()):
+            raise Full
         row = db.execute("UPDATE assists SET state='connected', code_hash=NULL, code_key='', token_hash=?, link=?, link_n=0, info=?, connected_at=?, ends_at=?+minutes*60 "
                          "WHERE state='waiting' AND code_hash=? RETURNING *",
                          (_hash(token), link.hex(), json.dumps(info, ensure_ascii=False), now, now, _hash(tag))).fetchone()
