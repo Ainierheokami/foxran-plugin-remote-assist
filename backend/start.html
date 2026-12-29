@@ -25,6 +25,8 @@ b { display: block }
 a, button { color: inherit; font: inherit; font-size: 14px }
 button { padding: 6px 14px; background: none; border: 1px solid var(--line); border-radius: 8px; cursor: pointer }
 a:focus-visible, button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px }
+footer { padding-top: 16px; border-top: 1px solid var(--line) }
+footer p + p { margin-top: 4px }
 [hidden] { display: none !important }
 </style>
 </head>
@@ -34,14 +36,16 @@ a:focus-visible, button:focus-visible { outline: 2px solid currentColor; outline
   <p class="soft" id="state">用要帮忙的那台 Windows 电脑打开这个页面</p>
   <p class="warn" id="app" hidden>请点右上角菜单，用浏览器打开</p>
   <ol>
-    <li><b>下载小程序</b><span class="soft"><a id="get" href="windows" download>点这里下载</a>，不用安装。浏览器说不常见，就选「保留」</span></li>
+    <li><b>下载小程序</b><span class="soft"><a id="get" href="windows" download>点这里下载</a>，不用安装。浏览器提示不常见时，选「保留」</span></li>
     <li><b>打开它</b><span class="soft">弹出蓝色提示时，点「更多信息」，再点「仍要运行」</span></li>
     <li><b>填配对码</b>
       <div id="code" hidden><span></span><button type="button">复制</button></div>
-      <span class="soft" id="note">向帮你的人要配对码</span></li>
+      <span class="soft" id="note">请对方把配对码发给你</span></li>
   </ol>
-  <p class="soft">连接前会先问你同不同意、给哪些权限，随时能改，关掉窗口就断开。</p>
-  <p class="warn">陌生来电，或者自称客服、公安让你打开的，请关掉。</p>
+  <footer class="soft">
+    <p>点了同意才会连接，对方能做什么由你选，关掉程序就断开。</p>
+    <p>只让你认识、信得过的人连接。</p>
+  </footer>
 </main>
 <script>
 // 配对码在 # 后面，浏览器不会把它发给服务器
@@ -51,7 +55,7 @@ if (found) {
   const code = found.slice(1).join('-'), [text, copy] = $('code').children
   text.textContent = code
   $('code').hidden = false
-  $('note').textContent = '建好后 10 分钟内有效，只能用一次。过期了就向帮你的人再要一个地址'
+  $('note').textContent = '10 分钟内有效。过期了，请对方重新发个地址'
   copy.onclick = async () => {
     try { await navigator.clipboard.writeText(code) } catch {
       getSelection().selectAllChildren(text)
@@ -64,7 +68,7 @@ if (found) {
 const agent = navigator.userAgent
 if (/MicroMessenger|QQ\//i.test(agent)) $('app').hidden = false
 else if (/Windows NT/.test(agent)) {
-  $('state').textContent = '小程序已经开始下载，没有开始就点下面的链接'
+  $('state').textContent = '小程序正在下载。没有反应的话，点第一步里的链接'
   const key = 'got' + location.hash
   let again = false
   try { again = sessionStorage.getItem(key); sessionStorage.setItem(key, '1') } catch {}
