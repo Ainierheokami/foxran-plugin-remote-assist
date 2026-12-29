@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Literal, Optional
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
@@ -18,7 +18,8 @@ FILE = "remote_assist.yaml"
 MIN_MINUTES, MAX_MINUTES = 10, 8 * 60
 # 防恶意的几个上限：设置项 -> (名字, 最小, 最大)。默认值在下面的类里
 LIMITS: Dict[str, tuple[str, int, int]] = {
-    "max_open": ("同时最多几次协助", 1, 200),
+    "max_open": ("同时最多几次协助（含等着连的）", 1, 200),
+    "max_connected": ("同时最多连着几台电脑", 1, 200),
     "tries_per_source": ("每个来源十分钟能输错几次配对码", 3, 100),
     "downloads_per_source": ("每个来源十分钟能下载几次程序", 5, 1000),
     "downloads_at_once": ("同时最多几个人在下载", 2, 500),
@@ -26,11 +27,19 @@ LIMITS: Dict[str, tuple[str, int, int]] = {
 }
 
 
+# 聊天里发起的协助能用的几项，和对方程序里的权限同名
+KINDS = ("folder", "screenshot", "run", "write_file", "control")
+
+
 class RemoteAssistConfig(BaseModel):
     site_url: str = ""
     operator: str = ""
     minutes: int = 120
+    chat_start: Literal["off", "admin", "anyone"] = "admin"  # 谁能让她在聊天里发起
+    chat_kinds: List[Literal["folder", "screenshot", "run", "write_file", "control"]] = list(KINDS)
+    owner_only: bool = True  # 聊天里发起的，只听发起的人
     max_open: int = 20
+    max_connected: int = 10
     tries_per_source: int = 10
     downloads_per_source: int = 30
     downloads_at_once: int = 30
@@ -102,6 +111,9 @@ def validate(raw: dict) -> RemoteAssistConfig:
         raise ValueError("协助人名字最多 30 个字")
     if not MIN_MINUTES <= cfg.minutes <= MAX_MINUTES:
         raise ValueError(f"默认时长是 {MIN_MINUTES} 到 {MAX_MINUTES} 分钟")
+    cfg.chat_kinds = [kind for kind in KINDS if kind in cfg.chat_kinds]
+    if "control" in cfg.chat_kinds and "screenshot" not in cfg.chat_kinds:
+        raise ValueError("要能操作键盘鼠标，得同时能看屏幕")
     for key, (label, low, high) in LIMITS.items():
         if not low <= getattr(cfg, key) <= high:
             raise ValueError(f"「{label}」是 {low} 到 {high}")
