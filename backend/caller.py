@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 import time
 from collections import OrderedDict
@@ -56,13 +58,19 @@ def _why(grant: Grant, operate: bool) -> str:
     return rules.refused(grant.assist, "control") or ("" if settings.feed_control else NOT_OPEN)
 
 
+def _who(turn: Turn) -> str:
+    """同一个人每次都一样的编号：名字会重。看不出是哪个账号。"""
+    mine = "\n".join([turn.platform, *(turn.people or (turn.session_id,))]) if turn.platform != "webui" else "webui"
+    return hmac.new(config.load_config().feed_token.encode(), mine.encode(), hashlib.sha256).hexdigest()[:16]
+
+
 def look_up(ticket: str) -> Optional[Dict[str, Any]]:
     """这张票是谁的、现在能用什么；不认识的返回 None。"""
     if (turn := _turn(ticket)) is None:
         return None
     # 接下来画面和字会经 MCP 到她那里，先标上防护
     usable = [shares.shown(grant) for grant in shares.grants(turn) if grant.assist["state"] == "connected"]
-    return {"name": turn.name, "local": rules.local(turn), "assists": [
+    return {"name": turn.name, "who": _who(turn), "local": rules.local(turn), "assists": [
         {"id": grant.assist["id"], "name": grant.assist["name"], "watch": not _why(grant, False), "operate": not _why(grant, True),
          "why": _why(grant, False) or _why(grant, True)} for grant in usable]}
 

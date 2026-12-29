@@ -42,8 +42,8 @@ class Turn:
     replay: bool = False
 
     def may(self, good: Callable[[str], bool]) -> bool:
-        """这一轮算不算他们的：在回应的人都行，或者最后说话的那个也在里面、他行。只是插了一句话的不算。"""
-        return bool(self.people) and (all(map(good, self.people)) or self.current in self.people and good(self.current))
+        """这一轮算不算他们的：在回应的人个个都行才算。别人的话和超管的一句闲话会并在同一轮，不能只看最后说话的。"""
+        return bool(self.people) and all(map(good, self.people))
 
     def admin(self) -> bool:
         """超管自己的，或者超管托付、还在做的。"""
@@ -136,12 +136,16 @@ def local(turn: Turn) -> bool:
         return True
     if turn.subagent:  # 子代理不带着在回应谁的话，认不准
         return False
-    return turn.admin() or settings.local_use == "listed" and turn.may(lambda who: _listed((turn.platform, who), settings.local_people))
+    if settings.local_use != "listed":
+        return turn.admin()
+    from app.projects.access import _is_admin
+
+    return turn.may(lambda who: _is_admin(turn, turn.platform, who) or _listed((turn.platform, who), settings.local_people))
 
 
 def borrowed(turn: Turn) -> bool:
-    """要排定时任务，而宿主会把它记在刚插话的人名下，那个人能用的比托她办事的人多。"""
-    if not turn.people or turn.current in turn.people or not turn.current or not config.load_config().feed_enabled:
+    """要排定时任务，而宿主会把它记在最后说话的人名下，那个人能用的比这一轮的人多。"""
+    if not turn.people or not turn.current or not config.load_config().feed_enabled:
         return False
     return local(replace(turn, people=(turn.current,))) and not local(turn)
 

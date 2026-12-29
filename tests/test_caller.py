@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from unittest.mock import ANY
 
 import pytest
 import test_live
@@ -69,7 +70,7 @@ async def test_no_ticket_unless_the_door_is_open(web, place):  # noqa: F811
 async def test_what_it_says(play, caplog):
     caplog.set_level(logging.DEBUG)
     kept = ticket(play.eight)
-    assert (await play.local("caller", ticket=kept)).json() == {"name": "人8", "local": False, "assists": []}
+    assert (await play.local("caller", ticket=kept)).json() == {"name": "人8", "who": ANY, "local": False, "assists": []}
     assert guard.of(play.eight.session_id) is None
     given = await play.give(level="watch")
     said = (await play.local("caller", ticket=kept)).json()["assists"]  # 同一张票，每次现算
@@ -85,7 +86,7 @@ async def test_what_it_says(play, caplog):
     owner = (await play.ask(play.owner)).json()
     assert owner["local"] is True and [item["id"] for item in owner["assists"]] == [play.id]
     admin = (await play.ask(tell(play.place.group, "42"))).json()
-    assert admin == {"name": "人42", "local": True, "assists": []}
+    assert admin == {"name": "人42", "who": ANY, "local": True, "assists": []}
     assert kept not in caplog.text
 
 
@@ -223,3 +224,17 @@ async def test_the_program_missed_it(play):
     now = play.now()
     store.unshare(play.id, given["id"])
     await until(lambda: now.state == "ended")
+
+
+async def test_a_word_from_the_admin_does_not_lift_the_whole_turn(play):
+    """别人要的事和超管一句闲话并在同一轮，谁最后说话都不算超管的；同一个人编号不变，不同的人不一样。"""
+    for people in (("8", "42"), ("42", "8")):
+        said = (await play.ask(play.place.speak(*people))).json()
+        assert said["local"] is False and said["assists"] == []
+        refused = await guard.gate(play.place.group, "cron", {"task": "x"}, True)
+        assert ("没有加" in (refused or "")) is (people[-1] == "42")
+    alone = [(await play.ask(play.place.speak(who))).json() for who in ("42", "42", "8")]
+    assert alone[0]["local"] is True and alone[0]["who"] == alone[1]["who"] != alone[2]["who"]
+    config.save_config(config.load_config().model_copy(update={"local_use": "listed", "local_people": ["onebot:8"]}))
+    assert (await play.ask(play.place.speak("8", "42"))).json()["local"] is True
+    assert (await play.ask(play.place.speak("7", "42"))).json()["local"] is False
