@@ -81,6 +81,20 @@ def error(assist_id: str) -> str:
     return feed.error if feed else ""
 
 
+def using(assist_id: str) -> List[Dict[str, str]]:
+    """现在谁在看、在操控。"""
+    live, feed, found = realtime.current(assist_id), _feeds.get(assist_id), []
+    if live is None:
+        return []
+    asking = "，等对方同意" if live.state in ("calling", "asking") else ""
+    if live.purpose != "watch":
+        return [{"who": live.by.name if live.by else "GameSight 网页", "doing": ("正在操控" if live.purpose == "control" else "正在用 GameSight 操作") + asking}]
+    for who in feed.wants if feed else ():
+        name = "网页" if who == PAGE else feed.by.name if feed.by else "GameSight 网页"
+        found.append({"who": name, "doing": ("正在看画面" if who == PAGE else "正在用 GameSight 看") + asking})
+    return found
+
+
 def _refusal(assist: Dict[str, Any]) -> str:
     """能不能看，不能就说原因。网页和本机接口都从这里过。"""
     if assist["state"] != "connected":

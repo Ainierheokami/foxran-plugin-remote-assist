@@ -130,6 +130,21 @@ def list_assists(_: bool = Depends(require_auth)):
     return {"assists": [_shown(item) for item in store.list_assists()], "devices": store.list_devices(), "guards": guard.listing(), "now": time.time()}
 
 
+def _overview_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    assist, owner = row["assist"], shares.owner(row["assist"], row["starter"])
+    using = [*feed.using(assist["id"]), *({"who": item["who"] or owner["name"], "doing": f"正在做：{item['title']}"} for item in row["doing"])]
+    return {**{key: assist[key] for key in ("id", "name", "state")}, "online": broker.online(assist), "owner": owner, "shares": row["shares"], "using": using}
+
+
+@router.get("/api/v1/remote-assist/overview")
+def show_overview(_: bool = Depends(require_auth)):
+    """谁能用哪台设备：没结束的每一台、服务器自己的 GameSight、谁能在聊天里发起。"""
+    settings = config.load_config()
+    return {"devices": [_overview_row(row) for row in store.overview()],
+            "local": {"on": settings.feed_enabled, "use": settings.local_use, "people": settings.local_people},
+            "chat": {"start": settings.chat_start, "people": settings.chat_people}}
+
+
 @router.post("/api/v1/remote-assist")
 async def create_assist(body: AssistCreate, user_id: str = Depends(get_current_user_id), _: bool = Depends(require_auth)):
     """每次协助单独开一个隐私会话：别人电脑里的内容不进长期记忆，也串不到别的协助里。"""
