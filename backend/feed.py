@@ -358,11 +358,15 @@ async def control(assist: Dict[str, Any], window: str, title: str, by: Any = Non
         if job.window != window:
             raise LiveError("正在操作另一个窗口，先停了再换")
         return
-    if now is not None and now.purpose != "watch":
+    # 她自己先用远程操控打开了游戏，现在交给 GameSight 跑脚本：是同一个对话的就接过来，别让她自己等自己
+    hers = now is not None and now.purpose == "control" and now.control and by is not None and now.by is not None and now.by.session_id == by.session_id
+    if now is not None and now.purpose != "watch" and not hers:
         raise LiveError("她正在操控这台电脑，等她停了再来")
     if _lately(realtime.declined, assist_id) or _lately(realtime.declined_control, assist_id):
         raise LiveError("对方刚拒绝或停掉过，过几分钟再要")
     view = realtime.check_view({"mode": "window", "window": window, **SPECS[LOCAL]})
+    if hers:
+        now.stop("接着由 GameSight 在选定的窗口里做")
     feed.by, feed.barred, feed.error = by, "", ""
     job = _jobs[assist_id] = _Job(window, by)
     job.task = asyncio.create_task(_operate(assist, job, view, title))

@@ -64,10 +64,10 @@ feed_control: false
 local_use: admin
 local_people: []
 
-# 开着防护的会话里，她用 GameSight 操作对方的电脑，不用每一步都问超管。要先打开 feed_enabled，操作还要 feed_control。
-# 打开的代价：对方屏幕上的字骗到她时，她在那个游戏窗口里乱点不会有人拦。
+# 开着防护的会话里，她用 GameSight 操作对方的电脑，对方在自己电脑上给的权限就算数，不再每一步问超管。
+# 要先打开 feed_enabled，操作还要 feed_control。代价：对方屏幕上的字骗到她时，她在那个游戏窗口里乱点不会有人拦。
 # 只管对方的电脑：碰这台服务器上的游戏、改脚本和配置，照旧每次都问。
-guard_game: false
+guard_game: true
 
-# GameSight 在 MCP 设置里的服务名，要一字不差；打开上面那项时必须写
+# GameSight 在 MCP 设置里的服务名。空着就自己认，写了就只认这一个，要一字不差
 guard_game_server: ""

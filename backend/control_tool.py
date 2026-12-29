@@ -191,7 +191,7 @@ class RemoteControlTool(BaseTool):
         if live is not None and live.purpose == "watch":
             live = None  # 网页或本机程序只看的，不是她的；start 时会自动顶掉
         if live is not None and live.purpose == "program":
-            return self._no(realtime.PROGRAM_BUSY + "：在 GameSight 里停，或者在网页的协助详情里点停止。")
+            return self._no(realtime.PROGRAM_BUSY + "：脚本跑完了要接着自己操控，用 GameSight 的 remote_control_status(stop=true) 停；人也可以在网页的协助详情里点停止。")
         if live is not None and live.by is not None and live.by.session_id != grant.session_id and not (action == "stop" and grant.mine):
             return self._no(f"{live.by.name or '别人'}正在另一个聊天里操控这台电脑，等停了再来。")
         if action == "act" and grant.level != "operate":

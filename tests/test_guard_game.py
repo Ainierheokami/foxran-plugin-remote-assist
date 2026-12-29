@@ -82,7 +82,7 @@ async def play(world, monkeypatch):  # noqa: F811
     session, remote, sight = made["session_id"], f"remote:{made['id']}", GameSight()
     tools = {}
     for server in ("my-games", "other"):
-        for name in (*game.TOOLS, "launch_game", "update_script", "pick_ui_object", "some_new_tool"):
+        for name in (*game.TOOLS, "launch_game", "run_stamina_clear", "get_stamina_status", "update_script", "pick_ui_object", "some_new_tool"):
             tool = _tool(sight, server, name)
             tools[tool.name] = tool
     find = tool_registry.get_tool
@@ -99,6 +99,9 @@ async def play(world, monkeypatch):  # noqa: F811
 
     async def asks(name, answer="deny", **more):
         waiting = call(name, **more)
+        await asyncio.sleep(0.15)
+        if waiting.done() and "还没去问超管" in str(waiting.result().error):  # 会动服务器的先提醒她一次
+            waiting = call(name, **more)
         request = await world.asked()
         world.manager.resolve(request.approval_id, answer)
         return await waiting
@@ -112,15 +115,67 @@ async def play(world, monkeypatch):  # noqa: F811
     call_meta.unregister_call_meta(NAME)
 
 
-async def test_off_by_default_and_everything_is_asked(play):
-    assert config.RemoteAssistConfig().guard_game is False
+async def test_turned_off_everything_is_asked(play):
     play.settings(guard_game=False)
     play.sight.selected = play.remote
     for name in game.TOOLS:
-        assert not (await play.asks(name, source_id=play.remote)).success
+        if name not in game._LISTS:
+            assert not (await play.asks(name, source_id=play.remote)).success
     assert play.sight.tickets == [] and play.sight.done == []
     assert (await play.asks("probe_step", "allow_once", step="click(x=1,y=1)")).success
     assert play.sight.tickets[-1][2]["local"] is True  # 票据也和以前一样
+
+
+async def test_the_question_says_which_computer(play):
+    """设置没打开、没写 GameSight 叫什么时也要说清楚。"""
+    play.settings(guard_game=False, guard_game_server="")
+
+    async def said(name, **args):
+        waiting = play.call(name, **args)
+        request = await play.world.asked()
+        play.world.manager.resolve(request.approval_id, "deny", "怎么不是操作我电脑")
+        return request.summary, str((await waiting).error)
+
+    for name in ("start_run", "launch_game", "run_stamina_clear", "get_stamina_status"):
+        warned = await play.call(name)  # 连着对方的电脑，先提醒她，不拿去问人
+        assert not warned.success and "还没去问超管" in warned.error and "服务器" in warned.error and not play.pending()
+        summary, told = await said(name)
+        assert "这台服务器" in summary and "这台服务器" in told and "怎么不是操作我电脑" in told
+    play.sight.selected = play.remote
+    summary, _ = await said("start_run")
+    assert "对方的电脑「" in summary and "服务器" not in summary
+    assert "对方的电脑「" in (await said("auto_bind_capture", source_id=play.remote))[0]
+    assert "对方的电脑「" in (await said("request_remote_control", game_id="demo"))[0]
+    assert "动的是" not in (await said("update_script"))[0]
+    play.sight.selected, play.sight.aware = "", False
+    assert "动的是" not in (await said("probe_step"))[0]  # 问不出来就不说，不猜
+    assert play.sight.done == []
+
+
+async def test_the_next_message_is_warned_again(play):
+    def turn(message):
+        ctx = play.ctx()
+        ctx.session_notes["current_task_message_ids"] = [message]
+        return ctx
+
+    assert "还没去问超管" in (await play.call("launch_game", on=turn("m1"))).error
+    assert not (await play.asks("launch_game", on=turn("m1"))).success
+    assert "还没去问超管" in (await play.call("launch_game", on=turn("m2"))).error
+
+
+async def test_lists_are_never_asked_and_not_private(play):
+    """只列有哪些脚本的不问，票据只限远程；看过也不算看过本机，不然往对方电脑上做每一步都要再问。"""
+    play.settings(guard_game=False, guard_game_server="")
+    mark = guard.of(play.session)
+    for name in game._LISTS:
+        assert (await play.call(name)).success and play.sight.tickets[-1][2]["local"] is False
+    assert not play.pending() and mark.read == []
+    play.sight.aware = False  # 不认票据的旧版本照旧问
+    assert (await play.asks("list_runnables", "allow_once")).success and mark.read == []
+    mark.read = ["my_games_list_runnables", "看了本机文件"]  # 旧版本记下的
+    guard._save(mark)
+    guard.load()
+    assert guard.of(play.session).read == ["看了本机文件"]
 
 
 async def test_the_other_computer_is_not_asked_about(play):
@@ -262,11 +317,13 @@ async def test_ordinary_sessions_keep_their_tickets(play):
     assert result.success and play.sight.tickets[-1][2]["local"] is True and not play.pending()
 
 
-async def test_the_name_must_be_written(play):
-    with pytest.raises(ValueError, match="服务名"):
-        play.settings(guard_game_server=" ")
-    base = "/api/v1/plugins/remote_assist/config"
-    now = (await play.web.get(base)).json()["config"]
-    assert now["guard_game"] is True and now["guard_game_server"] == "my-games"
-    assert (await play.web.post(base, json={"config": {**now, "guard_game_server": ""}})).status_code == 400
-    assert config.validate({}).guard_game is False
+async def test_the_name_may_be_left_out(play):
+    """默认就开着，不写名字自己认；写了就只认那一个。"""
+    assert config.validate({}).guard_game is True
+    play.settings(guard_game_server=" ")
+    assert (await play.call("auto_bind_capture", source_id=play.remote)).success
+    assert (await play.call("request_remote_control", game_id="demo")).success and not play.pending()
+    assert all(who["local"] is False for *_, who in play.sight.tickets)
+    assert caller.look_up(caller.meta(play.ctx(), "my-games", "get_run_result")[caller.KEY])["local"] is False  # 没经过关卡的
+    play.sight.selected = ""
+    assert not (await play.asks("start_run")).success  # 动服务器的照旧问

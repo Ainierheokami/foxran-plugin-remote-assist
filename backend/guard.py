@@ -40,6 +40,7 @@ class Mark:
     def __init__(self, session_id: str, until: float, read: Optional[List[str]] = None) -> None:
         self.session_id, self.until, self.read = session_id, until, read or []
         self.windows: Set[str] = set()  # 标记以后她自己新开的浏览器窗口：里面没有以前的登录状态
+        self.warned: Set[tuple] = set()  # 哪一轮的哪个工具，已经提醒过它动的是服务器
         self.asking = asyncio.Lock()  # 一次只问一件，免得回一句「允许」对上了另一件
 
 
@@ -164,10 +165,13 @@ def load() -> None:
         db.execute(_TABLE)
         db.execute("DELETE FROM guards WHERE until<?", (time.time() - store.KEEP_SECONDS,))
         rows = db.execute("SELECT * FROM guards").fetchall()
+    from . import game
+
     _marks.clear()
     for row in rows:
         if row["until"] > time.time():
-            _marks[row["session_id"]] = Mark(row["session_id"], row["until"], json.loads(row["read"]))
+            read = [what for what in json.loads(row["read"]) if not game.only_lists(what)]  # 3.6.0 以前把脚本清单也算进去了
+            _marks[row["session_id"]] = Mark(row["session_id"], row["until"], read)
             private_sessions.hold_learning(row["session_id"], owner=OWNER)
         else:
             private_sessions.release_learning(row["session_id"], row["until"])
@@ -425,14 +429,14 @@ def full(name: str, args: Params) -> str:
     return "\n".join(lines)
 
 
-async def _ask(mark: Mark, name: str, args: Params, summary: str) -> Optional[str]:
+async def _ask(mark: Mark, name: str, args: Params, summary: str, where: str = "") -> Optional[str]:
     from app.projects.approval import ApprovalRequest, approval_manager, denial_message
 
     async with mark.asking:
         outcome = await approval_manager.request(ApprovalRequest(
             approval_id=uuid.uuid4().hex[:12], session_id=mark.session_id, project_name="", kind="guard",
             summary=summary, detail=full(name, args), cwd="", rule="", once_only=True))
-    return None if outcome.approved else f"「{name}」没有执行。{denial_message(outcome)}别换别的工具做同一件事。"
+    return None if outcome.approved else f"「{name}」没有执行。{f'它动的是{where}。' if where else ''}{denial_message(outcome)}"
 
 
 async def _note(mark: Mark, what: str) -> None:
@@ -469,12 +473,12 @@ def only_remote(session_id: str, server: str, tool: str) -> bool:
             let.used = True
             return False
     settings = config.load_config()
-    return settings.guard_game and settings.feed_enabled and server == settings.guard_game_server and of(session_id) is not None
+    return settings.guard_game and settings.feed_enabled and settings.guard_game_server in ("", server) and of(session_id) is not None
 
 
 async def _game(ctx: Any, turn: rules.Turn, mark: Mark, name: str, args: Params) -> bool:
     settings = config.load_config()
-    if not settings.guard_game or not settings.feed_enabled:
+    if not settings.feed_enabled:
         return False
     from . import game
 
@@ -505,7 +509,14 @@ async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]
         return await _ask(mark, name, args, f"要把下面的内容送到对方电脑上。她在这个对话里看过本机的东西（{known}），确认里面没有不该给对方的")
     elif await _passes(ALLOWED, ctx, mark, name, args) or await _game(ctx, turn, mark, name, args):
         return None
-    refused = await _ask(mark, name, args, f"她想用「{name}」。这个对话连过别人的电脑，这一步可能是对方电脑上的文字指使的")
+    from . import game
+
+    where = await game.where(turn, name, args)
+    this = (tuple(sorted(str(one) for one in (getattr(ctx, "session_notes", None) or {}).get("current_task_message_ids") or [])), name)
+    if this not in mark.warned and (wrong := await game.wrong_computer(turn, where)):
+        mark.warned = {one for one in mark.warned if one[0] == this[0]} | {this}
+        return f"「{name}」{wrong}"
+    refused = await _ask(mark, name, args, f"她想用「{name}」{f'，动的是{where}' if where else ''}。这个对话连过别人的电脑，这一步可能是对方电脑上的文字指使的", where)
     if refused is None:
         _let.set(_Let(str(ctx.session_id), name, False))
         mark.windows.clear()  # 经允许的操作可能在窗口里登录了什么
@@ -513,6 +524,6 @@ async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]
             from app.runtime import private_sessions
 
             private_sessions.let_through()
-        if name not in _NOTHING_BACK:
+        if name not in _NOTHING_BACK and not game.only_lists(name):
             await _note(mark, " ".join(visible(f"{name} {args.get('action') or args.get('command') or args.get('path') or args.get('prompt') or ''}").split())[:60])
     return refused

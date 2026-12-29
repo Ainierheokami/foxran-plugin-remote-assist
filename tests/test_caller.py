@@ -83,8 +83,8 @@ async def test_what_it_says(play, caplog):
     assert off["watch"] and not off["operate"] and "没有打开" in off["why"]
     await shares.remove(play.id, given["id"], "网页")
     assert (await play.local("caller", ticket=kept)).json()["assists"] == []
-    owner = (await play.ask(play.owner)).json()
-    assert owner["local"] is True and [item["id"] for item in owner["assists"]] == [play.id]
+    owner = (await play.ask(play.owner)).json()  # 防护中的对话，没经超管点过的只限远程
+    assert owner["local"] is False and [item["id"] for item in owner["assists"]] == [play.id]
     admin = (await play.ask(tell(play.place.group, "42"))).json()
     assert admin == {"name": "人42", "who": ANY, "local": True, "assists": []}
     assert kept not in caplog.text
@@ -208,6 +208,19 @@ async def test_her_own_session_of_control(play, use):  # noqa: F811
     assert now.state == "ended" and not (await asyncio.wait_for(waiting, 2)).success
     assert not (await use("look", ctx=play.eight)).success and play.now() is None
     assert [op["who"] for op in store.ops(play.id) if op["title"] == "开始实时操控"] == ["人8", "人8"]
+
+
+async def test_she_opens_the_game_then_the_script_takes_over(play, use):  # noqa: F811
+    """她用 remote_control 打开了游戏，接着申请跑脚本：自己那场让出来；别的聊天的还是要等。"""
+    await play.give()
+    await play.give("100", "group")
+    assert (await use("start", title="打开游戏", ctx=play.eight)).success
+    hers = play.now()
+    got = await play.control(tell(play.place.group, "7"))
+    assert got.status_code == 409 and "等她停" in got.json()["detail"] and hers.state == "ready"
+    assert (await play.control(play.eight)).status_code == 202 and hers.state == "ended"
+    await until(play.ready)
+    assert play.now().purpose == "program" and (await play.act(press(), release())).status_code == 200
 
 
 async def test_taken_back_while_the_other_side_is_deciding(play):

@@ -78,7 +78,7 @@ async def test_only_the_owner_until_he_shares(shared):
     for ctx in (tell(shared.other, "8"), tell(shared.admin, "42"), tell(shared.group, "7"), tell(shared.group, "42")):
         for action in ({"action": "query", "name": "system"}, {"action": "run", "command": "x", "title": "x", "reason": "x"}, {"action": "end"}):
             assert "没有连着" in (await do(**action, session_ctx=ctx)).error
-        assert places.assisted_place(ctx) is None and guard.of(ctx.session_id) is None
+        assert places.assisted_place(ctx).facts == [places.AWAY, places.WHICH] and guard.of(ctx.session_id) is None
     assert (await shared.look(tell(shared.mine, "7"))).data == "Windows 11"
 
 

@@ -97,7 +97,7 @@ async def test_nothing_runs_on_the_host_until_a_superadmin_allows_it(world):
     assert "长" * 3000 in request.detail and "<U+202E>" in request.detail  # 完整内容，藏不住字
     world.manager.resolve(request.approval_id, "deny", "不行")
     result = await waiting
-    assert not result.success and "不行" in result.error and "别换别的工具" in result.error
+    assert not result.success and "不行" in result.error and "不要换个方式" in result.error
     assert not world.tool("coding_agent").ran
 
 
@@ -136,7 +136,7 @@ async def test_no_answer_is_a_refusal(world, monkeypatch):
     real = world.manager.request
     monkeypatch.setattr(world.manager, "request", lambda request: real(request, timeout=0.05))
     result = await world.call("some_new_plugin_tool", session)  # 新装的工具不在名单里，默认要问
-    assert not result.success and "没有确认" in result.error and "别换别的工具" in result.error
+    assert not result.success and "没有确认" in result.error and "不要换个方式" in result.error
     assert not world.tool("some_new_plugin_tool").ran
 
 

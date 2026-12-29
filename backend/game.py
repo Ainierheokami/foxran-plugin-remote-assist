@@ -1,4 +1,4 @@
-"""防护中的会话里，用 GameSight 帮别人玩他电脑上的游戏，不用每一步都问超管（设置里打开才有）。
+"""防护中的会话里，用 GameSight 帮别人玩他电脑上的游戏，不用每一步都问超管：对方在自己电脑上给的权限就算数（设置里能关）。
 
 同一个工具既能对着对方的电脑，也能对着这台服务器，对方屏幕上的字可能指使她切过来，所以这里放行的每一次都只发“只限远程”的票据
 （``rules.Turn.remote_only``）：GameSight 每个请求都拿票据来问，答的是不能用这台服务器，它自己就不做。
@@ -37,7 +37,15 @@ TOOLS: Dict[str, str] = {
     **dict.fromkeys((STATUS, "capture_snapshot", "read_screen_text", "detect_ui_objects", "probe_step",
                      "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish"), THERE),
 }
+# 只说有哪些脚本、怎么写、游戏里按什么键，没有这台服务器上的私人内容。窗口标题会带出网页名，所以列来源、看状态的不算
+_LISTS = ("list_runnables", "step_reference", "get_game_guide", "remote_control_status")
+FINDS = {"list_remote_windows", "request_remote_control"}  # 不写 source_id 就是他能用的那一台远程电脑
 OPERATE = {"request_remote_control", "probe_step", "start_run", "stop_run", "assist_act", "assist_finish"}
+
+
+def only_lists(name: str) -> bool:
+    """经允许用过也不算她看过本机的内容，不然以后往对方电脑上做每一步都要问。"""
+    return name.endswith(tuple(f"_{tool}" for tool in _LISTS))
 
 
 def _sends(tool: str, args: Dict[str, Any]) -> bool:
@@ -74,21 +82,77 @@ async def _state(tool: Any, turn: Turn) -> Optional[Dict[str, Any]]:
         return None
 
 
+HERE = "这台服务器，不是对方的电脑"
+_ONLY_HERE = ("launch_game", "close_game", "run_stamina_clear", "sync_stamina", "get_stamina_status")  # 只能动、只能查服务器上的游戏
+
+
+def _gamesight(name: str) -> Any:
+    """是 GameSight 的工具就给出来。设置里写了它叫什么就只认那个，没写就看同一个服务有没有那两个查来源的工具。"""
+    from app.mcp.tool_adapter import MCPToolWrapper
+    from app.tools.registry import tool_registry
+
+    tool = tool_registry.get_tool(name)
+    if not isinstance(tool, MCPToolWrapper) or config.load_config().guard_game_server not in ("", tool.mcp_server):
+        return None
+    prefix = name.removesuffix(tool.tool_def.name)
+    return tool if all(isinstance(tool_registry.get_tool(prefix + one), MCPToolWrapper) for one in (SOURCES, STATUS)) else None
+
+
+async def where(turn: Turn, name: str, args: Dict[str, Any]) -> str:
+    """这一步会动哪台电脑，写给点头的人和她看；不是 GameSight 的工具、问不出来的返回空。"""
+    tool = _gamesight(name)
+    if tool is None or not config.load_config().feed_enabled:
+        return ""
+    what = tool.tool_def.name
+    names = {f"remote:{grant.assist['id']}": grant.assist["name"] for grant in await asyncio.to_thread(shares.grants, turn) if grant.assist["state"] == "connected"}
+    if what in _ONLY_HERE:
+        return HERE
+    asked = str(args.get("source_id") or "").strip()
+    if asked in names:
+        return f"对方的电脑「{names[asked]}」"
+    if what == "auto_bind_capture" and not asked:
+        return HERE
+    if what in FINDS and not asked and len(names) == 1:
+        return f"对方的电脑「{next(iter(names.values()))}」"
+    if TOOLS.get(what) != THERE:
+        return ""
+    state = await _state(tool, turn)
+    if state is None:
+        return ""
+    return f"对方的电脑「{names[state['selected']]}」" if state["selected"] in names else HERE
+
+
+async def wrong_computer(turn: Turn, where: str) -> str:
+    """连着对方的电脑，这一步却会动服务器：多半是弄错了，先跟她说，不拿去问人。没有就是空的。"""
+    if where != HERE:
+        return ""
+    names = [grant.assist["name"] for grant in await asyncio.to_thread(shares.grants, turn) if grant.assist["state"] == "connected"]
+    if not names:
+        return ""
+    return (f"没有执行，也还没去问超管：这一步动的是你所在的服务器，而这个对话正连着「{'」「'.join(names)}」。他要的多半是在那台上做："
+            "游戏没开就用 remote_control 或 remote_computer 在那台上打开，再用 GameSight 的 request_remote_control（只写 game_id 就行）申请操作，对方同意后 start_run。"
+            "从对话里分不清他说的是哪台，就先问他一句；他说清了就是要动服务器上的，再原样调用一次，会去问超管。")
+
+
 async def passes(turn: Turn, read_host: bool, name: str, args: Dict[str, Any]) -> bool:
     """这一步能不能不问。放行的，调用方必须让这一次只拿到“只限远程”的票据（guard.only_remote）。"""
     from app.mcp.tool_adapter import MCPToolWrapper
     from app.tools.registry import tool_registry
 
-    tool = tool_registry.get_tool(name)
-    if not isinstance(tool, MCPToolWrapper) or tool.mcp_server != config.load_config().guard_game_server:
+    tool, settings = tool_registry.get_tool(name), config.load_config()
+    if not isinstance(tool, MCPToolWrapper):
         return False
     what = tool.tool_def.name
+    if what in _LISTS and _gamesight(name) is not None:  # 只是清单，设置没打开也不用问，照样只发只限远程的票据
+        return await _state(tool, turn) is not None
+    if not settings.guard_game or _gamesight(name) is None:
+        return False
     when = TOOLS.get(what)
     if when is None or read_host and _sends(what, args):
         return False
     devices = await asyncio.to_thread(_devices, turn, what in OPERATE)
     asked = str(args.get("source_id") or "").strip()
-    if not devices or when == NAMED and asked not in devices:
+    if not devices or when == NAMED and asked not in devices and not (what in FINDS and not asked):
         return False
     state = await _state(tool, turn)
     if state is None:

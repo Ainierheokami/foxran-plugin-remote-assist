@@ -279,6 +279,9 @@ async def test_what_live_control_did_is_a_change_on_record(web):
 async def test_she_is_told_whose_computer_it_is(web):
     made, _ = await connect(web)
     assert "客户甲" in facts(made["session_id"]) and "Windows 11" in facts(made["session_id"]) and "每次问对方：看文件夹和文件" in facts(made["session_id"])
+    never = " ".join(place.assisted_place(context("别的")).facts)  # 还没连过的也要知道有这回事
+    assert "没连着" in never and "start" in never and "问清楚" in never and "客户甲" not in never
+    config.save_config(config.load_config().model_copy(update={"chat_start": "off"}))
     assert place.assisted_place(context("别的")) is None
     other = (await web.post(URL, json={"name": "乙", "operator": "丙"})).json()
     await join(web, other["code"], admin="否")

@@ -4,8 +4,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from . import broker, guard, rules, shares, store
+from . import broker, config, guard, rules, shares, store
 from .rules import plain
+
+
+# 有两台电脑时她最容易弄错的几处。只说有哪几台、各自什么情况，怎么做由她定
+WHICH = ("动手前先认准是哪台：你所在的服务器和他自己的电脑是两台，可能装着同样的游戏。他没说清、从前面的对话也看不出是哪台时，这一轮只回一句问清楚（哪台，还是两台都要），"
+         "先不加载工具、不查、不做；说两边都有，只是在讲哪里装了，不等于两边都要做。前面正在说的就是哪台，或者他说了，就别再问。"
+         "说起上面的情况（游戏做没做完、开没开着）要带上是哪台：先前用 GameSight 跑的，没写明远程的都是服务器上的，不算他电脑上的；没在那台上查过就说没查过。")
+AWAY = ("他自己的电脑现在没连着，你看不到也动不了。他要你在他电脑上做事，第一步就是用 remote_computer 的 start 把配对链接发给他：直接发，不用先问要不要，"
+        "也别先去查服务器上的 GameSight。")
 
 
 def describe(assist: Dict[str, Any], grant: Optional[shares.Grant] = None) -> List[str]:
@@ -15,7 +23,7 @@ def describe(assist: Dict[str, Any], grant: Optional[shares.Grant] = None) -> Li
     online = broker.online(assist)
     state = {"waiting": "还没连上", "ended": f"已经结束（{assist['end_reason']}）"}.get(assist["state"]) or ("连着" if online else "暂时没连着")
     system = "，".join(value for key in ("os", "user") if (value := plain(assist["info"].get(key))))
-    facts = [f"「{assist['name']}」，正在接受远程协助的别人的电脑，{state}。{system}"]
+    facts = [f"「{assist['name']}」，正在接受远程协助的电脑，{state}。{system}"]
     if grant is not None:
         facts.append(f"这是{shares.owner_name(assist)}发起的协助，分享给{'这个群，群里谁开口都能让你做' if grant.group else '这个人'}，"
                      f"{'只能看文件、看屏幕、查信息，不能改动' if grant.level != 'operate' else '能看也能操作'}。结束、再分享、请对方放权只听主人的，主人收回就用不了了。"
@@ -27,11 +35,17 @@ def describe(assist: Dict[str, Any], grant: Optional[shares.Grant] = None) -> Li
         facts.append(f"对方给的权限——{broker.usable_text(assist, broker.allow(assist['id']))}。对方给的只有对方能改{ask}。不用再问不等于可以随便动，照样只做和问题有关的。")
     elif assist["state"] != "ended" and (off := broker.off_text(assist)):
         facts.append(f"{off}。")
+    if online:
+        facts.append("他说「我的电脑」「我这台」，指的多半就是它。看它、动它用 remote_computer、remote_control；别的工具默认动的是你所在的服务器，"
+                     "GameSight 也一样，要在它上面跑现成的游戏脚本，先在它上面打开游戏，再用 GameSight 的 request_remote_control 接过去。")
+    elif assist["state"] != "waiting":
+        facts.append(AWAY)
+    facts.append(WHICH)
     facts.append("它读不到宿主机和沙盒的文件，反过来也一样。")
     if assist["info"].get("admin") == "否":
         facts.append("对方的程序没有管理员权限，重启服务、改系统设置会失败。真需要时重新发起一次协助，让对方在同意页点「用管理员身份重新打开」。")
     if guard.of(grant.session_id if grant is not None else assist["session_id"]) is not None:
-        facts.append("这个对话连过别人的电脑，正在防护：协助自己的工具、沙盒、看图、搜索、用没用过的 session_id 开浏览器看公开网页，都直接能用；别的工具每次先问超管，没同意就停下来说明，别换法子。")
+        facts.append("这个对话连过别人的电脑，正在防护：协助自己的工具、沙盒、看图、搜索、用没用过的 session_id 开浏览器看公开网页，都直接能用；别的工具你照常直接调用，程序会当场弹出来等超管点，不用你先在聊天里要许可，也别因为“还没授权”停下来等；点一次只管那一次。被拒绝了看理由：说你弄错了地方就改过来接着做，别的就停下来说明，别换法子。")
     if grant is None and (known := broker.known_before(assist)):
         facts.append(known)
     return facts
@@ -52,13 +66,22 @@ def helper_kit(session_id: str) -> Optional[Any]:
                {"remote_computer": ["start", "end", "request", "share", "unshare"]})
 
 
+def _none_yet(turn: rules.Turn) -> Optional[Any]:
+    """还没连过谁的电脑。她能在这里发起的话，也要让她知道有这回事，不然会拿服务器上的顶替。"""
+    from app.projects.environments import Place
+
+    if turn.subagent or turn.replay or config.load_config().chat_start == "off" or store.for_session(turn.session_id) is not None:
+        return None
+    return Place("remote_computer", "用户自己的电脑", "remote_computer", [AWAY, WHICH])
+
+
 def assisted_place(session_ctx: Any) -> Optional[Any]:
     from app.projects.environments import Place
 
     turn = rules.turn_of(session_ctx)
     items = [shares.shown(grant) for grant in shares.grants(turn)]
     if not items:
-        return None
+        return _none_yet(turn)
     first, *more = [item for item in items if item.assist["state"] != "ended"] or items
     facts = describe(first.assist, first)
     if turn.platform == "webui" and broker.online(first.assist):

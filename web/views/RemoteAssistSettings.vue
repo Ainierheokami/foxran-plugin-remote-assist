@@ -82,11 +82,11 @@
               </div>
               <div class="space-y-2 border-t pt-4">
                 <label class="flex items-start gap-2 text-sm"><input v-model="config.guard_game" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
-                  <span>帮对方玩游戏时不用每步问我<span class="block text-xs text-muted-foreground">连过别人电脑的对话开着防护，她每用一次 GameSight 都要超管点允许。打开后，操作对方的电脑不再问；碰这台服务器上的游戏、改脚本和配置还是每次都问</span>
+                  <span>帮对方玩游戏时不用每步问我<span class="block text-xs text-muted-foreground">连过别人电脑的对话开着防护，她每用一次 GameSight 都要超管点允许。打开后，对方在自己电脑上给的权限就算数，操作对方的电脑不再问；碰这台服务器上的游戏、改脚本和配置还是每次都问</span>
                     <span class="mt-1 block text-xs text-amber-600">代价：对方屏幕上的字要是骗到了她，她在那个游戏窗口里乱点，不会有人拦</span></span></label>
                 <label v-if="config.guard_game" class="block space-y-1.5"><span class="text-sm font-medium">GameSight 的 MCP 服务名</span>
-                  <input v-model="config.guard_game_server" :class="field" class="font-mono" required @input="dirty = true" />
-                  <span class="block text-xs text-muted-foreground">和 MCP 设置里写的一字不差。写错了，或者 GameSight 里没填下面的令牌，就还是每步都问</span></label>
+                  <input v-model="config.guard_game_server" :class="field" class="font-mono" placeholder="空着就自己认" @input="dirty = true" />
+                  <span class="block text-xs text-muted-foreground">可以不写。要写就和 MCP 设置里的一字不差；写错了，或者 GameSight 里没填下面的令牌，就还是每步都问</span></label>
               </div>
               <div class="space-y-1 border-t pt-4 text-sm"><p class="font-medium">服务地址</p>
                 <p class="text-xs text-muted-foreground">在同一台服务器上填 <code class="font-mono text-foreground">http://127.0.0.1:端口</code>，端口换成 Foxran 服务监听的那个，后面不带路径。不要填对外的网址，转发来的取不到画面</p></div>
