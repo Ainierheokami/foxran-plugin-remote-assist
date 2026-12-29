@@ -646,7 +646,7 @@ async def test_watching_from_the_page(stage, web):
     stage.client.box[0] += 200
     assert (await waiting).headers["x-frame"] > first.headers["x-frame"] and live._used == used
     live.status("正在找打印机设置")
-    assert (await web.get(url)).json()["live"] == {"id": live.id, "state": "ready", "doing": "正在找打印机设置", "paused": "", "control": True, "purpose": "control"}
+    assert (await web.get(url)).json()["live"] == {"id": live.id, "state": "ready", "doing": "正在找打印机设置", "paused": "", "control": True, "purpose": "control", "who": ""}
     assert (await web.post(f"{url}/live/stop")).status_code == 200
     assert live.state == "ended" and "网页上叫停" in live.reason and (await web.get(url)).json()["state"] == "connected"
     assert (await web.post(f"{url}/live/stop")).status_code == 404
@@ -661,5 +661,5 @@ async def test_a_helper_gets_the_picture_instead_of_her(stage, use):
     assert started.success, started.error
     assert len(ctx.session_notes[IMAGE_SINK]) == 1 and use.seen == []
     kit = sys.modules[f"{NAME}.backend.place"].helper_kit(ctx.session_id)
-    assert kit.tools == ["remote_computer", "remote_control"] and {"start", "end", "request"} == set(kit.kept["remote_computer"])
+    assert kit.tools == ["remote_computer", "remote_control"] and {"start", "end", "request", "share", "unshare"} == set(kit.kept["remote_computer"])
     assert sys.modules[f"{NAME}.backend.place"].helper_kit("别的会话") is None

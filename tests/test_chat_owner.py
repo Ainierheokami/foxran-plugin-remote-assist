@@ -25,6 +25,7 @@ def place(web, monkeypatch, tmp_path):
     """真的身份库和历史库。群 100；超管 42、43，普通人 7、8；都和她私聊过，9 没有。"""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
 
     from app.adapters.control.policy import platform_policy
     from app.conversation import store as history
@@ -32,7 +33,7 @@ def place(web, monkeypatch, tmp_path):
     from app.projects import access
     from app.tasks.core import wake
 
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine)()
     monkeypatch.setattr("app.memory.memory_manager.memory_manager", SimpleNamespace(db_session=db))

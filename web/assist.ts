@@ -7,18 +7,23 @@ export type Level = 'always' | 'ask' | 'never'
 export const allowed: [string, string][] = [['folder', '看文件夹和文件'], ['screenshot', '看屏幕'], ['run', '运行命令'], ['write_file', '改文件'], ['control', '操作键盘鼠标']]
 export const levels: Record<Level, string> = { always: '不用再问', ask: '每次问对方', never: '没给' }
 export type OpState = 'queued' | 'sent' | 'done' | 'failed' | 'refused' | 'cancelled'
-export interface AssistOp { id: string; kind: string; title: string; reason: string; impact: string; args: Record<string, any>; state: OpState; created_at: number; done_at: number | null; text: string; image: string }
+export interface AssistOp { id: string; kind: string; title: string; reason: string; impact: string; args: Record<string, any>; state: OpState; created_at: number; done_at: number | null; text: string; image: string; who: string }
 export interface Assist {
   id: string; name: string; operator: string; minutes: number; session_id: string; device_id: string; allow: Record<string, Level> | null
   state: 'waiting' | 'connected' | 'ended'; online: boolean; info: Record<string, string>
   created_at: number; code_expires: number; connected_at: number | null; ends_at: number | null; ended_at: number | null; end_reason: string
   code?: string; link?: string; invite?: string  // 还没连上时才有
   ops?: AssistOp[]; live: AssistLive | null
+  owner?: string; shares?: AssistShare[]  // 只有详情里有
   watch_error?: string  // 网页要看画面没要到的原因
 }
 
+/** 主人把这次协助分享给谁了。 */
+export interface AssistShare { id: number; kind: 'person' | 'group'; platform: string; target: string; name: string; level: 'watch' | 'operate'; by: string; created_at: number }
+export const shareLevels: Record<AssistShare['level'], string> = { operate: '能操作', watch: '只能看' }
+
 /** 正在进行的实时画面：agent 在操控（control），或只是网页、本机程序在看（watch）。 */
-export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' | 'program' }
+export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean; purpose: 'watch' | 'control' | 'program'; who: string }
 
 /** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
 export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
@@ -49,6 +54,12 @@ export async function endAssist(id: string): Promise<Assist> {
 }
 export async function deleteAssist(id: string) {
   await api.delete(`/v1/remote-assist/${id}`)
+}
+export async function shareAssist(id: string, body: Pick<AssistShare, 'kind' | 'platform' | 'target' | 'name' | 'level'>) {
+  await api.post(`/v1/remote-assist/${id}/shares`, body)
+}
+export async function unshareAssist(id: string, share: number) {
+  await api.delete(`/v1/remote-assist/${id}/shares/${share}`)
 }
 export async function assistImage(id: string, op: string): Promise<Blob> {
   return (await api.get(`/v1/remote-assist/${id}/images/${op}`, { responseType: 'blob' })).data
@@ -103,6 +114,7 @@ export function assistReport(assist: Assist) {
   const lines = [`远程协助记录：${assist.name}`, `协助人：${assist.operator}`, `连接：${at(assist.connected_at)}`, `结束：${at(assist.ended_at)} ${assist.end_reason}`, '']
   for (const op of assist.ops || []) {
     lines.push(`[${at(op.created_at)}] ${op.title} —— ${opStatus(op)}`)
+    if (op.who) lines.push(`  谁让做的：${op.who}`)
     if (op.reason) lines.push(`  原因：${op.reason}`)
     if (op.impact) lines.push(`  影响：${op.impact}`)
     const detail = op.args.command || op.args.path || wanted(op)

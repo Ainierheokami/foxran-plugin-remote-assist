@@ -118,12 +118,13 @@ def web(plugin, tmp_path, monkeypatch):
     api, broker, guard, notify, program, store = (sys.modules[f"{NAME}.backend.{name}"] for name in ("api", "broker", "guard", "notify", "program", "store"))
     monkeypatch.setattr(paths, "DATA_DIR", tmp_path)
     monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
-    for kept in ("_seen", "_waiting", "_allow", "_turn", "_told", "_polls"):
+    for kept in ("_seen", "_waiting", "_allow", "_turn", "_told", "_polls", "_doing"):
         monkeypatch.setattr(broker, kept, {})
     monkeypatch.setattr(broker, "POLL_SECONDS", 0.3)
     monkeypatch.setattr(program, "warm", lambda: None)
     monkeypatch.setattr(program, "_failed", None)
-    for kept in (api._wrong, api._downloads, api._calls, store._alive, api._once, guard._marks):
+    for kept in (api._wrong, api._downloads, api._calls, store._alive, api._once, guard._marks,
+                 sys.modules[f"{NAME}.backend.rules"]._whose, sys.modules[f"{NAME}.backend.caller"]._tickets):
         kept.clear()
     monkeypatch.setattr(notify, "_since", 0.0)
     made, woken = [], []

@@ -36,6 +36,11 @@
               </div>
               <label class="flex items-start gap-2 text-sm"><input v-model="config.owner_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
                 <span>只听发起的人<span class="block text-xs text-muted-foreground">协助放在发起人和她的私聊里进行，群里看不到内容。关掉后，超管在群里发起的就留在群里，那里的超管都能指挥，群友也看得到结果</span></span></label>
+              <div role="radiogroup" aria-labelledby="ra-share" class="space-y-2">
+                <p id="ra-share" class="text-sm font-medium">谁能把协助分享给别人</p>
+                <label v-for="[value, label, about] in sharers" :key="value" class="flex items-start gap-2 text-sm"><input v-model="config.share" type="radio" name="ra-share" :value="value" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
+                  <span>{{ label }}<span class="block text-xs text-muted-foreground">{{ about }}</span></span></label>
+              </div>
               <label class="block space-y-1.5"><span class="text-sm font-medium">最长多少分钟</span>
                 <input v-model.number="config.minutes" type="number" :min="range[0]" :max="range[1]" :class="field" @input="dirty = true" />
                 <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
@@ -67,7 +72,15 @@
                 <span>局域网里的电脑也能取<span class="block text-xs text-muted-foreground">内网地址都放行，包括这台机器上的容器；经过反向代理转发的仍然不行</span></span></label>
               <label class="flex items-start gap-2 text-sm"><input v-model="config.feed_control" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
                 <span>也能操作对方选中的一个窗口<span class="block text-xs text-muted-foreground">比如让 GameSight 帮对方玩游戏。照对方给的键盘鼠标权限来，对方一动鼠标就停手；多数游戏不许自动操作，对方的账号可能被处罚</span></span></label>
-              <div class="space-y-1 text-sm"><p class="font-medium">服务地址</p>
+              <div role="radiogroup" aria-labelledby="ra-local" class="space-y-2 border-t pt-4">
+                <p id="ra-local" class="text-sm font-medium">聊天里谁能让她用这台服务器上的 GameSight</p>
+                <label v-for="[value, label] in locals" :key="value" class="flex items-center gap-2 text-sm"><input v-model="config.local_use" type="radio" name="ra-local" :value="value" class="h-4 w-4 shrink-0" @change="dirty = true" />{{ label }}</label>
+                <p class="text-xs text-muted-foreground">说的是服务器自己的画面和游戏。别人的电脑不看这里，看是谁发起的、分享给了谁</p>
+                <label v-if="config.local_use === 'listed'" class="block space-y-1.5"><span class="text-sm font-medium">指定的人</span>
+                  <textarea v-model="localPeople" rows="3" :class="field" class="font-mono" placeholder="onebot:10001" @input="dirty = true" />
+                  <span class="block text-xs text-muted-foreground">一行一个，写成「平台:账号」</span></label>
+              </div>
+              <div class="space-y-1 border-t pt-4 text-sm"><p class="font-medium">服务地址</p>
                 <p class="text-xs text-muted-foreground">在同一台服务器上填 <code class="font-mono text-foreground">http://127.0.0.1:端口</code>，端口换成 Foxran 服务监听的那个，后面不带路径。不要填对外的网址，转发来的取不到画面</p></div>
               <div class="space-y-1.5 text-sm"><p class="font-medium">令牌</p>
                 <template v-if="config.feed_token">
@@ -112,13 +125,18 @@ const button = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted
 const group = 'space-y-4 rounded-lg border p-4'
 const small = 'rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50'
 const field = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; feed_control?: boolean; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; [limit: string]: string | number | boolean | string[] | undefined }
+type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; share?: 'owner' | 'admin'; local_use?: 'admin' | 'listed' | 'anyone'; local_people?: string[]; feed_control?: boolean; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; [limit: string]: string | number | boolean | string[] | undefined }
 const starts = [
   ['off', '不许', '她不能在聊天里发起，要到网页上新建。已经连着的不会断'],
   ['admin', '只有超管', '别人叫她发起，她会拒绝'],
   ['listed', '超管和指定的人', '在下面写上他们的账号'],
   ['anyone', '所有人', '配对码只私聊给本人。程序分不清连的是谁的电脑：有人可能拿你的网址去连别人的，对方会看到是谁发起的'],
 ]
+const sharers = [
+  ['owner', '发起的人自己', '他跟她说一声就能分享给别人或一个群，随时能收回，协助结束就没了'],
+  ['admin', '只有超管', '超管也可以在网页的协助详情里分享'],
+]
+const locals = [['admin', '只有超管'], ['listed', '超管和指定的人'], ['anyone', '所有人']]
 const config = ref<Config | null>(null)
 const defaults = ref<Partial<Config>>({})
 const limits = ref<{ key: string; label: string; min: number; max: number }[]>([])
@@ -132,10 +150,13 @@ const busy = ref(false)
 const dirty = ref(false)
 const error = ref('')
 const shown = ref(false)
-const people = computed({
-  get: () => (config.value?.chat_people || []).join('\n'),
-  set: (text) => { if (config.value) config.value.chat_people = text.split('\n') },
+const lines = (key: 'chat_people' | 'local_people') => computed({
+  get: () => (config.value?.[key] || []).join('\n'),
+  set: (text) => { if (config.value) config.value[key] = text.split('\n') },
 })
+const people = lines('chat_people')
+const localPeople = lines('local_people')
+const tidy = (names?: string[]) => (names || []).map((one) => one.trim()).filter(Boolean)
 const copied = ref('')
 const sure = ref(false)
 
@@ -162,7 +183,7 @@ async function run(work: Promise<{ data: any }>, failed: string) {
 }
 const load = () => run(host.api.get(API), '读不到设置，看看插件启用了没有')
 async function save() {
-  if (config.value && await run(host.api.post(API, { config: { ...config.value, chat_people: (config.value.chat_people || []).map((one) => one.trim()).filter(Boolean) } }), '没存上，稍后再试')) host.ui.toast?.success('已保存')
+  if (config.value && await run(host.api.post(API, { config: { ...config.value, chat_people: tidy(config.value.chat_people), local_people: tidy(config.value.local_people) } }), '没存上，稍后再试')) host.ui.toast?.success('已保存')
 }
 /** 键鼠离不开看屏幕：勾键鼠带上看屏幕，去掉看屏幕也去掉键鼠。 */
 function allow(kind: string, on: boolean) {

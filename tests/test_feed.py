@@ -17,7 +17,7 @@ from remote_assist_plugin_under_test.backend import api, config, feed, live  # n
 
 pytestmark = pytest.mark.asyncio
 FEED = "/remote-assist/feed"
-NAMES = ("list", "start", "windows", "frame", "stop")
+NAMES = ("list", "start", "windows", "frame", "stop", "caller")
 SETTINGS = "/api/v1/plugins/remote_assist"
 
 

@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from app.logger import setup_logger
 
-from . import store
+from . import rules, store
 
 logger = setup_logger(__name__)
 
@@ -88,12 +88,22 @@ def put(session_id: str, until: float) -> None:
 
 
 def _connected_until(session_id: str) -> float:
-    """这个对话还连着的协助最晚到几点；没有就是 0。"""
-    return max((item["ends_at"] for item in store.connected() if item["session_id"] == session_id), default=0.0)
+    """这个对话还连着的协助最晚到几点，分享来的也算；没有就是 0。"""
+    shown = store.shown()
+    return max((item["ends_at"] for item in store.connected() if item["session_id"] == session_id or (item["id"], session_id) in shown), default=0.0)
 
 
 def joined(assist: Dict[str, Any]) -> None:
     put(assist["session_id"], assist["ends_at"] + KEEP_SECONDS)
+
+
+def shared(assist: Dict[str, Any], session_id: str, share_id: int) -> None:
+    """靠分享用这台电脑的对话，看到对方任何东西之前叫：和协助自己的对话一样标上。"""
+    session_id, until = _owner(session_id), assist["ends_at"] + KEEP_SECONDS
+    store.show_to(assist["id"], session_id, share_id)
+    mark = of(session_id)
+    if mark is None or mark.until < until:
+        put(session_id, until)
 
 
 def looked_back(session_id: str) -> None:
@@ -161,11 +171,17 @@ def load() -> None:
             private_sessions.release_learning(row["session_id"], row["until"])
     for assist in store.connected():  # 从没有防护的旧版更新上来时，正连着的也要标上
         joined(assist)
+    ends = {assist["id"]: assist["ends_at"] for assist in store.connected()}
+    for assist_id, session_id in store.shown():
+        if assist_id in ends:
+            put(session_id, ends[assist_id] + KEEP_SECONDS)
 
 
 def listing() -> List[Dict[str, Any]]:
     """给协助页面看的。"""
-    connected = {item["session_id"] for item in store.connected()}
+    items = store.connected()
+    ids = {item["id"] for item in items}
+    connected = {item["session_id"] for item in items} | {session for assist_id, session in store.shown() if assist_id in ids}
     return [{"session_id": mark.session_id, "until": mark.until, "connected": mark.session_id in connected}
             for mark in list(_marks.values()) if mark.until > time.time()]
 
@@ -424,6 +440,9 @@ async def _note(mark: Mark, what: str) -> None:
 
 
 async def gate(ctx: Any, name: str, args: Params, action: bool) -> Optional[str]:
+    turn = rules.turn_of(ctx)  # 每一步都看：叫醒的那一轮要在有人插话之前记下是谁的
+    if action and name == "cron" and args.get("operation", "add") == "add" and rules.borrowed(turn):
+        return "定时任务没有加：这一轮在做别人托付的事，现在加会记在刚插话的人名下。让要加的人自己单独说一次。"
     if not _marks:
         return None
     mark = of(getattr(ctx, "session_id", ""))

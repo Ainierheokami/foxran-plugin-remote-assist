@@ -609,6 +609,7 @@ def test_the_private_chat_must_really_be_the_admins(monkeypatch, tmp_path):
     """群里和私聊是两个账号时：要确认过是同一个人，那个账号自己也得是超管。"""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
 
     from app.adapters.control.policy import platform_policy
     from app.conversation import store as history

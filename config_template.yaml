@@ -26,6 +26,9 @@ chat_kinds: [folder, screenshot, run, write_file, control]
 # 改成 false，超管在群里发起的就留在群里，那里的超管都能指挥。不是超管发起的，一直是搬到私聊
 owner_only: true
 
+# 谁能把一次协助分享给别人或某个群：owner 发起的人自己就能、admin 只有超管能。协助结束分享就没了；网页上超管总能加、能收回
+share: owner
+
 # 下面几项防有人捣乱，平时不用改。
 
 # 同时最多几次协助（等着连接的也算）。
@@ -55,3 +58,8 @@ feed_lan: false
 # 本机程序还能操作对方的一个窗口（比如帮忙打游戏的），要先打开上面的 feed_enabled。
 # 还是要对方给了看屏幕和键盘鼠标的权限，只能动选定的那个窗口；对方一动鼠标键盘就停手。
 feed_control: false
+
+# 这台服务器上的 GameSight（本机的游戏）在聊天里谁能让她用：admin 只有超管、listed 超管和下面名单里的人、anyone 所有人。
+# 要先打开 feed_enabled 才有用。对方电脑不归这里管，看上面的分享
+local_use: admin
+local_people: []

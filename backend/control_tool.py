@@ -21,7 +21,7 @@ from app.logger import setup_logger
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 
 from . import live as realtime
-from . import rules, store
+from . import rules, shares, store
 from .live import Frame, Live, LiveError
 
 logger = setup_logger(__name__)
@@ -135,6 +135,7 @@ class RemoteControlInput(ToolInputSchema):
         "{\"do\":\"drag\",\"path\":[[x,y],…],\"ms\":500}；{\"do\":\"scroll\",\"x\",\"y\",\"dy\":-3} 负数往下；{\"do\":\"type\",\"text\"}；{\"do\":\"key\",\"keys\":[\"ctrl\",\"s\"]}；"
         "{\"do\":\"down\"}、{\"do\":\"up\"} 按住、松开；{\"do\":\"until_change\",\"rect\":[x,y,宽,高],\"ms\":3000} 等那块变了再往下，到时间没变就停在这步；{\"do\":\"wait\",\"ms\":300}。一次总共最多 30 秒。"))
     window: str = Field("", max_length=40, description="parts 可选：窗口编号，不写就是最前面的窗口。")
+    device: str = Field("", max_length=60, description="能用的不止一台时写：用哪台，名字或编号。")
     wait: float = Field(0, ge=0, le=WAIT_SECONDS, description="look 可选：等画面变化，最多几秒。")
 
 
@@ -159,22 +160,34 @@ class RemoteControlTool(BaseTool):
     args_schema = RemoteControlInput
 
     async def execute(self, action: str = "", title: str = "", view: Optional[Dict[str, Any]] = None, steps: Optional[List[Dict[str, Any]]] = None,
-                      wait: float = 0, window: str = "", session_ctx: Optional[Any] = None, **kwargs: Any) -> ToolResult:
+                      wait: float = 0, window: str = "", device: str = "", session_ctx: Optional[Any] = None, **kwargs: Any) -> ToolResult:
         if session_ctx is None or getattr(session_ctx, "is_subagent", False):
             return self._no("实时操控只能在绑定了这次协助的会话里用。")
-        assist = await asyncio.to_thread(store.for_session, str(session_ctx.session_id))
-        if assist is None:
-            return self._no("这个会话没有连着别人的电脑。让用户在网页「远程协助」里新建一次。")
-        if why := rules.not_theirs(assist, session_ctx):
-            return self._no(why)
+        try:
+            grant = await asyncio.to_thread(shares.reach, rules.turn_of(session_ctx), device)
+        except shares.CannotUse as exc:
+            return self._no(str(exc))
+        await asyncio.to_thread(shares.shown, grant)
+        done = await self._do(grant, action, title, view, steps, wait, window, session_ctx)
+        if done.success and isinstance(done.data, str):
+            done.data = await asyncio.to_thread(shares.label, grant) + done.data
+        return done
+
+    async def _do(self, grant: shares.Grant, action: str, title: str, view: Optional[Dict[str, Any]], steps: Optional[List[Dict[str, Any]]],
+                  wait: float, window: str, session_ctx: Any) -> ToolResult:
+        assist = grant.assist
         live = realtime.current(assist["id"])
         if live is not None and live.purpose == "watch":
             live = None  # 网页或本机程序只看的，不是她的；start 时会自动顶掉
         if live is not None and live.purpose == "program":
             return self._no(realtime.PROGRAM_BUSY + "：在 GameSight 里停，或者在网页的协助详情里点停止。")
+        if live is not None and live.by is not None and live.by.session_id != grant.session_id and not (action == "stop" and grant.mine):
+            return self._no(f"{live.by.name or '别人'}正在另一个聊天里操控这台电脑，等停了再来。")
+        if action == "act" and grant.level != "operate":
+            return self._no("主人只分享了看，不能操作。")
         try:
             if action == "start":
-                return self._yes(await self._start(assist, live, view, title, session_ctx))
+                return self._yes(await self._start(grant, live, view, title, session_ctx))
             if live is None:
                 return self._no("现在没有在实时操控。" + ("" if action == "stop" else "要接着做就先 start。"))
             if action == "stop":
@@ -191,7 +204,7 @@ class RemoteControlTool(BaseTool):
                 frame, _ = await live.settled(timeout=1.5)
                 return self._yes("换好了。" + await self._picture(live, frame, session_ctx, again=True))
             if action == "act":
-                return await self._act(assist, live, steps, title, session_ctx)
+                return await self._act(grant, live, steps, title, session_ctx)
             return self._yes(await self._look(live, wait, session_ctx))
         except LiveError as exc:
             return self._no(str(exc))
@@ -202,7 +215,8 @@ class RemoteControlTool(BaseTool):
     def _no(self, text: str) -> ToolResult:
         return ToolResult(self.name, False, error=text)
 
-    async def _start(self, assist: Dict[str, Any], live: Optional[Live], view: Optional[Dict[str, Any]], title: str, ctx: Any) -> str:
+    async def _start(self, grant: shares.Grant, live: Optional[Live], view: Optional[Dict[str, Any]], title: str, ctx: Any) -> str:
+        assist = grant.assist
         if live is not None:
             raise LiveError("已经在实时操控了，直接 look 或 act；要换范围用 view。")
         if not title.strip():
@@ -210,13 +224,13 @@ class RemoteControlTool(BaseTool):
         blind = not await self._sees(ctx)
         if blind and not _reads_parts(assist):
             raise LiveError("现在用的聊天模型看不了图，对方的程序又是旧版、读不了控件，没法操作界面。请用户给这个会话换一个能看图的模型，或者请对方重新下载程序，或者改用 remote_computer 的命令。")
-        asked = {"control": not rules.refused(assist, "control"), "title": title.strip()[:80]}
+        asked = {"control": grant.level == "operate" and not rules.refused(assist, "control"), "title": title.strip()[:80]}
         try:
-            live = await realtime.start(assist, view, True, title)
+            live = await realtime.start(assist, view, grant.level == "operate", title, by=grant)
         except LiveError as exc:
-            await self._record(assist["id"], "开始实时操控", asked, "refused" if isinstance(exc, realtime.Refused) else "failed", str(exc))
+            await self._record(grant, "开始实时操控", asked, "refused" if isinstance(exc, realtime.Refused) else "failed", str(exc))
             raise LiveError(f"没开起来：{exc}。别接着再要，先在聊天里跟人说一声。") from exc
-        await self._record(assist["id"], "开始实时操控", asked, "done")
+        await self._record(grant, "开始实时操控", asked, "done")
         only = "" if live.control else f"这一场只能看。{live.no_control}。" if live.no_control else "对方只让看，没给键盘鼠标。真要操作的话先 stop，用 remote_computer 的 request 去请（want 写 control），同意了再 start。"
         if blind:
             only += "你现在用的模型看不了图，只能靠 parts 列出来的控件操作，读不到控件的程序就做不了，别猜坐标。\n"
@@ -228,7 +242,7 @@ class RemoteControlTool(BaseTool):
             await live.latest(last.frame, wait)
         return await self._picture(live, await live.latest(), ctx, again=True)
 
-    async def _act(self, assist: Dict[str, Any], live: Live, steps: Any, title: str, ctx: Any) -> ToolResult:
+    async def _act(self, grant: shares.Grant, live: Live, steps: Any, title: str, ctx: Any) -> ToolResult:
         shown = _shown.get(live)
         realtime.check_steps(steps, *((shown.w, shown.h) if shown else (realtime.MAX_SIDE, realtime.MAX_SIDE)))
         if realtime.by_part(steps):
@@ -244,16 +258,16 @@ class RemoteControlTool(BaseTool):
         try:
             done = await live.act(real, shown.frame if shown else None if realtime.by_part(steps) else await live.latest())
         except LiveError as exc:
-            await self._record(assist["id"], title.strip()[:80] or _titles(real), {"steps": brief}, "failed", str(exc))
+            await self._record(grant, title.strip()[:80] or _titles(real), {"steps": brief}, "failed", str(exc))
             raise
         except asyncio.CancelledError:
             # 会话被停止：对方那边已经松手，记录也要留下
-            await asyncio.shield(self._record(assist["id"], title.strip()[:80] or _titles(real), {"steps": brief}, "failed", "被叫停"))
+            await asyncio.shield(self._record(grant, title.strip()[:80] or _titles(real), {"steps": brief}, "failed", "被叫停"))
             raise
         spent = f"{time.monotonic() - started:.1f} 秒"
         stuck = done.step + 1 if done.step is not None else 0
         said = "都做了" if done.ok else f"停在第 {stuck} 步" if stuck else "没做成"
-        await self._record(assist["id"], title.strip()[:80] or _titles(real), {"steps": brief}, "done" if done.ok else "failed", done.text or said)
+        await self._record(grant, title.strip()[:80] or _titles(real), {"steps": brief}, "done" if done.ok else "failed", done.text or said)
         if not done.ok:
             where = f"停在第 {stuck} 步，前面的已经做了、后面的没做" if stuck else "没有做完，不确定做到哪一步"
             why = realtime.PAUSED[live.paused] if live.paused else "先看清现在的画面再决定，别把整串原样重发"
@@ -300,9 +314,9 @@ class RemoteControlTool(BaseTool):
 
         return await asyncio.to_thread(main_model_sees_images, ctx)
 
-    async def _record(self, assist_id: str, title: str, args: Dict[str, Any], state: str, text: str = "") -> None:
+    async def _record(self, grant: shares.Grant, title: str, args: Dict[str, Any], state: str, text: str = "") -> None:
         try:
-            await asyncio.to_thread(store.record, assist_id, "control", title, args, state, text)
+            await asyncio.to_thread(store.record, grant.assist["id"], "control", title, args, state, text, grant.who)
         except Exception:
             logger.warning("[远程协助] 实时操控没记上", exc_info=True)
 

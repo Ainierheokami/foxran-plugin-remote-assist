@@ -1,11 +1,13 @@
-"""聊天里发起的协助，谁能指挥、能做哪些事。设置改了马上生效，已经连着的也一样；网页里新建的不受这些限制。
+"""这一轮是替谁做的；聊天里发起的协助，谁能指挥、能做哪些事。设置改了马上生效，已经连着的也一样；网页里新建的不受这些限制。
 
 对方在自己电脑上给的权限是另一道，两道都过才行。
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, List
 
 from . import config, store
 from .store import Account
@@ -24,46 +26,141 @@ def refused(assist: Dict[str, Any], kind: str) -> str:
             "真需要的话，请超管到「设置 → 远程协助」勾上，或者到网页「远程协助」里新建一次")
 
 
-def not_theirs(assist: Dict[str, Any], session_ctx: Any) -> str:
-    """现在说话的人不能指挥这次协助就返回原因，能指挥返回空。
+@dataclass(frozen=True)
+class Turn:
+    """这一轮在哪个会话、替谁做的。由程序认，模型说了不算。"""
+
+    session_id: str
+    platform: str
+    conversation: Any = None
+    bot_name: Any = None
+    people: tuple[str, ...] = ()  # 在回应谁的话；没有人开口的（叫醒、定时任务）是宿主当时记下的那个账号
+    current: str = ""  # 宿主眼里现在说话的人。做到一半有人插话就会变，不能只看它
+    spoke: bool = False  # 真有人开口，不是叫醒的
+    name: str = ""
+    subagent: bool = False
+    replay: bool = False
+
+    def may(self, good: Callable[[str], bool]) -> bool:
+        """这一轮算不算他们的：在回应的人都行，或者最后说话的那个也在里面、他行。只是插了一句话的不算。"""
+        return bool(self.people) and (all(map(good, self.people)) or self.current in self.people and good(self.current))
+
+    def admin(self) -> bool:
+        """超管自己的，或者超管托付、还在做的。"""
+        from app.projects.access import _is_admin
+
+        if self.subagent or self.replay:
+            return False
+        return self.platform == "webui" or self.may(lambda who: _is_admin(self, self.platform, who))
+
+
+KEPT_TURNS = 2000
+# (会话, 消息或事件的编号) -> (谁的, 是不是真有人开口)。叫醒的那一轮不在聊天记录里，第一次看到时记下，之后有人插话也不改
+_whose: "OrderedDict[tuple[str, str], tuple[str, bool]]" = OrderedDict()
+
+
+def plain(value: Any, most: int = 80) -> str:
+    """别人能随便起的名字、对方的程序报来的：压成一行、别太长。"""
+    return " ".join("".join(char if char.isprintable() else " " for char in str(value or "")).split())[:most]
+
+
+def turn_of(session_ctx: Any) -> Turn:
+    """和宿主的 access 一样，看这一轮在回应哪几条话，不看最后说话的是谁。"""
+    from app.conversation.replay_id import is_replay_session
+    from app.message import is_notice_sender
+
+    notes = getattr(session_ctx, "session_notes", None) or {}
+    session_id, current = str(getattr(session_ctx, "session_id", "") or ""), str(notes.get("current_user_id") or "")
+    anchors = {str(mid) for mid in notes.get("current_task_message_ids") or [] if mid}
+    names, said = {current: str(notes.get("current_user_name") or "")}, {}
+    for message in reversed(list(getattr(session_ctx, "history", None) or [])[-300:]):
+        mid, who = str(getattr(message, "internal_id", "") or ""), str(getattr(message, "user_id", None) or "")
+        if mid in anchors and mid not in said and who and getattr(message, "role", None) == "user":
+            said[mid] = (who, not is_notice_sender(who))
+            names.setdefault(who, str(getattr(message, "user_name", "") or ""))
+    for mid in sorted(anchors):
+        if mid in said:
+            _whose[session_id, mid] = said[mid]
+        else:
+            said[mid] = _whose.setdefault((session_id, mid), (current, False))
+        _whose.move_to_end((session_id, mid))
+    while len(_whose) > KEPT_TURNS:
+        _whose.popitem(last=False)
+    whose = list(said.values()) or [(current, False)]
+    people = tuple(sorted({who for who, _ in whose if who}))
+    platform = str(getattr(session_ctx, "platform", "") or "")
+    return Turn(session_id, platform, getattr(session_ctx, "conversation", None), getattr(session_ctx, "bot_name", None), people, current,
+                bool(people) and all(real for _, real in whose), "、".join(plain(names.get(who) or who, 30) for who in people[:3]) or ("网页" if platform == "webui" else ""),
+                bool(getattr(session_ctx, "is_subagent", False)), is_replay_session(session_id))
+
+
+def not_theirs(assist: Dict[str, Any], turn: Turn) -> str:
+    """这个会话自己的协助，这一轮不能指挥就返回原因，能指挥返回空。
 
     聊天里发起的多半绑在发起人和她的私聊上：那里只有他，剩下的只要认出不是他本人的轮次（别的会话传来的话、她自己起意）。
     不用宿主的 access.refuse：它会记住这一步，一小时里连发起人自己要做也拦。"""
-    from app.conversation.replay_id import is_replay_session
-    from app.projects.access import _is_admin, is_superadmin
+    from app.projects.access import _is_admin
 
-    if getattr(session_ctx, "is_subagent", False) or is_replay_session(session_ctx.session_id):
-        return "子代理和重放不能操作对方的电脑。"
     starter = store.starter(assist["id"])
     if not from_chat(assist) or not starter:
-        return "" if is_superadmin(session_ctx) else "只有超管可以操作对方的电脑。"
-    if str(session_ctx.platform) == "webui":  # 网页里只有他自己
+        return "" if turn.admin() else "只有超管可以操作对方的电脑。"
+    if turn.platform == "webui":  # 网页里只有他自己
         return ""
     if (starter.get("conversation") or {}).get("scope") != "private":  # 超管在群里发起，设置里说留在群里
         if config.load_config().owner_only:
             return "设置改成了只听发起的人，协助要在私聊里做。先用 end 结束这一次，再重新发起。"
-        return "" if is_superadmin(session_ctx) else "只有超管可以操作对方的电脑，刚才说话的不是超管。"
+        return "" if turn.admin() else "只有超管可以操作对方的电脑，刚才说话的不是超管。"
     owner = store.account(starter)
-    if (str(session_ctx.platform), str((session_ctx.session_notes or {}).get("current_user_id") or "")) != owner:
+    if [(turn.platform, who) for who in turn.people] != [owner]:
         return "这次协助只听发起的人的。这一轮不是他本人在说话，等他自己在这个私聊里开口。"
-    if store.by_admin(starter) and not any(_is_admin(session_ctx, *who) for who in accounts(owner)) and not may_start(owner, False):
+    if store.by_admin(starter) and not any(_is_admin(turn, *who) for who in accounts(owner)) and not may_start(owner, False):
         return "发起的人已经不是超管了，不能再操作对方的电脑。"
     return ""
+
+
+def is_owner(assist: Dict[str, Any], turn: Turn) -> bool:
+    """这一轮只有主人（发起人）本人。网页新建的没有平台账号，在平台上谁都不是。"""
+    owner = store.account(store.starter(assist["id"]))
+    if not all(owner) or not turn.people or turn.subagent or turn.replay:
+        return False
+    people = {(turn.platform, who) for who in turn.people}
+    return people == {owner} or people <= set(accounts(owner))
+
+
+def local(turn: Turn) -> bool:
+    """能不能用这台服务器上的 GameSight。那也是一台设备，主人是超管。"""
+    settings = config.load_config()
+    if turn.replay:
+        return False
+    if turn.platform == "webui" or settings.local_use == "anyone":
+        return True
+    if turn.subagent:  # 子代理不带着在回应谁的话，认不准
+        return False
+    return turn.admin() or settings.local_use == "listed" and turn.may(lambda who: _listed((turn.platform, who), settings.local_people))
+
+
+def borrowed(turn: Turn) -> bool:
+    """要排定时任务，而宿主会把它记在刚插话的人名下，那个人能用的比托她办事的人多。"""
+    if not turn.people or turn.current in turn.people or not turn.current or not config.load_config().feed_enabled:
+        return False
+    return local(replace(turn, people=(turn.current,))) and not local(turn)
 
 
 def accounts(who: Account) -> List[Account]:
     """他自己，和已经确认是同一个人的其他账号。
 
     私聊还没确认的号，只有和本人的号放在同一次 confirmed_people 里查才分得出来，所以不拿两次查询的结果比。"""
+    from sqlalchemy.orm import Session
+
     from app.memory.identity_links import IdentityLinkStore, confirmed_people
     from app.memory.memory_manager import memory_manager
 
-    db = memory_manager.db_session
-    person = confirmed_people(db, [who]).get(who)
-    if not person:
-        return [who]
-    known = [(str(item.platform), str(item.external_user_id)) for item in IdentityLinkStore(db).accounts(person)]
-    same = confirmed_people(db, {who, *known})
+    with Session(bind=memory_manager.db_session.get_bind(), autoflush=False) as db:  # 多半在别的线程里查，不能和宿主共用一个
+        person = confirmed_people(db, [who]).get(who)
+        if not person:
+            return [who]
+        known = [(str(item.platform), str(item.external_user_id)) for item in IdentityLinkStore(db).accounts(person)]
+        same = confirmed_people(db, {who, *known})
     return [who, *(item for item in known if item != who and same.get(item) == same[who])]
 
 
@@ -72,8 +169,11 @@ def may_start(who: Account, admin: bool) -> bool:
     settings = config.load_config()
     if settings.chat_start == "off":
         return False
-    return admin or settings.chat_start == "anyone" or settings.chat_start == "listed" and any(
-        f"{platform.lower()}:{account}" in settings.chat_people for platform, account in accounts(who))
+    return admin or settings.chat_start == "anyone" or settings.chat_start == "listed" and _listed(who, settings.chat_people)
+
+
+def _listed(who: Account, names: List[str]) -> bool:
+    return any(f"{platform.lower()}:{account}" in names for platform, account in accounts(who))
 
 
 def asker(session_ctx: Any) -> str:

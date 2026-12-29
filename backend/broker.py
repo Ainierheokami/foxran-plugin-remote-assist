@@ -60,12 +60,15 @@ _TITLES = {"list_dir": "查看文件夹", "read_file": "读取文件", "screensh
 live_for: Callable[[str], Optional[Dict[str, Any]]] = lambda assist_id: None
 # 协助结束时叫实时操控一起停：(assist_id, reason)
 end_live: Callable[[str, str], None] = lambda assist_id, reason: None
+# 分享收回（gone）或改成只能看时，叫停靠它开的实时操控：(assist_id, share_id, gone, reason)
+drop_live: Callable[[str, int, bool, str], None] = lambda assist_id, share_id, gone, reason: None
 
 _seen: Dict[str, float] = {}
 _allow: Dict[str, Dict[str, str]] = {}
 _waiting: Dict[str, asyncio.Event] = {}
 _turn: Dict[str, asyncio.Lock] = {}
 _told: Dict[str, tuple[Any, float]] = {}
+_doing: Dict[str, tuple[Any, str]] = {}  # 正在做的 -> (靠哪个分享, 种类)
 _polls: Dict[str, int] = {}  # 每次协助最新的是第几个 poll
 
 
@@ -177,8 +180,8 @@ def check(assist: Dict[str, Any], kind: str, args: Dict[str, Any], reason: str) 
         raise ValueError(f"对方没有给「{ALLOW[permission]}」这项权限，只有对方自己能放开。真需要的话，用 request 去请（want 写 {permission}，reason 写清为什么），对方同意了再做")
 
 
-async def ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], *, title: str = "", reason: str = "", impact: str = "") -> Dict[str, Any]:
-    """交给对方做，等到有结果。对方拒绝、超时没理都算有结果。
+async def ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], *, title: str = "", reason: str = "", impact: str = "", by: Any = None) -> Dict[str, Any]:
+    """交给对方做，等到有结果。对方拒绝、超时没理都算有结果。by 是谁要做的（shares.Grant），没有就是网页和调试接口。
 
     一台电脑一次只交一件：对方那边本来就逐件弹窗，都交过去的话，排在后面的还没轮到就先超时了。"""
     check(assist, kind, args, reason)
@@ -189,13 +192,19 @@ async def ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], *, title:
         if not online(current):
             raise ValueError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
         check(current, kind, args, reason)  # 排队的时候对方可能改了权限
-        return await _ask(current, kind, args, title, reason, impact)
+        if by is not None and (why := await asyncio.to_thread(by.lost, kind in CHANGES)):
+            raise ValueError(why)
+        return await _ask(current, kind, args, title, reason, impact, by)
 
 
-async def _ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], title: str, reason: str, impact: str) -> Dict[str, Any]:
+async def _ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], title: str, reason: str, impact: str, by: Any) -> Dict[str, Any]:
     title = title.strip() or QUERIES.get(str(args.get("name")), "") or _TITLES.get(kind, kind)
-    op_id = await asyncio.to_thread(store.add_op, assist["id"], kind, args, title[:80], reason.strip()[:300], impact.strip()[:300])
+    op_id = await asyncio.to_thread(store.add_op, assist["id"], kind, args, title[:80], reason.strip()[:300], impact.strip()[:300], by.who if by else "")
     bell = _bell(op_id)
+    if by is not None and by.share_id:
+        _doing[op_id] = (by, kind)
+        if why := await asyncio.to_thread(by.lost, kind in CHANGES):  # 刚交出去就收回了
+            await _call_off(op_id, by, why)
     wake(assist["id"])
     logger.info("[远程协助] %s：%s（%s）", assist["id"], title[:80], kind)
     permission = KINDS[kind][1]
@@ -210,10 +219,26 @@ async def _ask(assist: Dict[str, Any], kind: str, args: Dict[str, Any], title: s
         raise
     finally:
         _waiting.pop(op_id, None)
+        _doing.pop(op_id, None)
     done = await asyncio.to_thread(store.op, op_id)
     if done is None:
         raise ValueError("协助记录已经删除")
+    if by is not None and done["state"] == "done" and (why := await asyncio.to_thread(by.lost, kind in CHANGES)):  # 刚做完就收回了，内容不给
+        return {**done, "state": "cancelled", "text": why, "image": ""}
     return done
+
+
+async def _call_off(op_id: str, by: Any, why: str) -> None:
+    await asyncio.to_thread(store.finish_op, op_id, by.assist["id"], "cancelled", f"{why}，这一步停了，已经跑起来的可能做了一部分")
+    if bell := _waiting.get(op_id):
+        bell.set()
+
+
+async def drop(share_id: int, reason: str) -> None:
+    """分享收回或改小了：靠它正在做的、排着队的都停下。库里要先改好。"""
+    for op_id, (by, kind) in list(_doing.items()):
+        if by.share_id == share_id and await asyncio.to_thread(by.lost, kind in CHANGES):
+            await _call_off(op_id, by, reason)
 
 
 def _live_due(assist_id: str) -> tuple[Optional[Dict[str, Any]], float]:
@@ -336,9 +361,11 @@ async def finish(assist_id: str, op_id: str, state: str, text: str = "", image: 
 async def end(assist_id: str, reason: str) -> None:
     pending = [item["id"] for item in await asyncio.to_thread(store.ops, assist_id) if item["state"] in store.OPEN]
     before = await asyncio.to_thread(store.get, assist_id)
+    looking = [session_id for shown_id, session_id in await asyncio.to_thread(store.shown) if shown_id == assist_id]
     await asyncio.to_thread(store.end, assist_id, reason)
     if before is not None and before["state"] == "connected":
-        await asyncio.to_thread(guard.ended, before["session_id"])
+        for session_id in (before["session_id"], *looking):
+            await asyncio.to_thread(guard.ended, session_id)
     for key in (*pending, assist_id):
         if bell := _waiting.pop(key, None):
             bell.set()
@@ -367,7 +394,7 @@ def known_before(assist: Dict[str, Any]) -> str:
     for item in past:
         day = time.strftime("%m-%d", time.localtime(item["connected_at"]))
         changed = [f"{op['title']}（{'做完了' if op['state'] == 'done' else '没做成'}）" for op in item["ops"] if op["kind"] in CHANGES and op["state"] in ("done", "failed")]
-        looked = list(dict.fromkeys(op["title"] for op in item["ops"] if op["kind"] not in (*CHANGES, "request") and op["state"] == "done"))
+        looked = list(dict.fromkeys(op["title"] for op in item["ops"] if op["kind"] not in (*CHANGES, "request", "share") and op["state"] == "done"))
         lines.append(f"{day} " + "；".join(part for part in (f"动过：{'、'.join(changed[-6:])}" if changed else "没有改动", f"看过：{'、'.join(looked[:6])}" if looked else "") if part))
     return "以前也协助过这台电脑。" + "。".join(lines) + "。细节用 remote_computer 的 history 看；情况可能已经变了，要用的再查一遍。"
 

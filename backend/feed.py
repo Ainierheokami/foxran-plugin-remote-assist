@@ -43,6 +43,8 @@ class _Feed:
     """一次协助里谁在看、开没开起来。"""
 
     def __init__(self) -> None:
+        self.by: Any = None  # 本机程序这会儿是替谁在看（shares.Grant）；人在 GameSight 网页上点的没有
+        self.barred = ""  # 分享收回了，本机程序再来取画面也不给，重新 start 才行
         self.wants: Dict[str, _Want] = {}
         self.error = ""
         self.task: Optional["asyncio.Task[None]"] = None
@@ -96,8 +98,25 @@ def _lately(when: Dict[str, float], assist_id: str) -> bool:
     return assist_id in when and time.monotonic() - when[assist_id] < DECLINED_SECONDS
 
 
-async def want(assist: Dict[str, Any], who: str, view: Optional[Dict[str, Any]] = None) -> None:
-    """要看。已经有一场就搭着看，没有就在后台开，不等对方同意。不能开就抛 LiveError。"""
+def _same(one: Any, two: Any) -> bool:
+    return (one.share_id if one else 0) == (two.share_id if two else 0)
+
+
+def _turn_away(feed: _Feed, assist_id: str, by: Any, need: bool) -> None:
+    """替别人来的：分享刚收回的不行，抢不了正在用的。不带票据的是人自己在网页上点的，照旧。"""
+    if by is None:
+        return
+    if why := by.lost(need):
+        raise LiveError(why)
+    job = _jobs.get(assist_id)
+    operating = job is not None and (not job.begun or (now := realtime.current(assist_id)) is not None and now.purpose == "program")
+    holder = job.by if operating else feed.by
+    if (operating or LOCAL in feed.wants) and not _same(holder, by):
+        raise LiveError(f"{holder.name if holder else '协助人'}正在用 GameSight 看这台电脑，等 TA 用完")
+
+
+async def want(assist: Dict[str, Any], who: str, view: Optional[Dict[str, Any]] = None, by: Any = None) -> None:
+    """要看。已经有一场就搭着看，没有就在后台开，不等对方同意。不能开就抛 LiveError。by 是本机程序替谁要的。"""
     if view is not None:
         view = realtime.check_view(view)
         if view["mode"] not in ("screen", "window"):
@@ -111,6 +130,9 @@ async def want(assist: Dict[str, Any], who: str, view: Optional[Dict[str, Any]] 
     elif now is None and _lately(realtime.declined, assist_id):
         raise LiveError("对方停止了共享，过几分钟再要，或者在网页上重新点看画面")
     feed = _feeds.setdefault(assist_id, _Feed())
+    if who == LOCAL:
+        _turn_away(feed, assist_id, by, False)
+        feed.by, feed.barred = by, ""
     feed.error = ""
     if now is not None and now.purpose != "watch":
         return
@@ -132,6 +154,8 @@ def seen(assist_id: str, who: str) -> None:
     if who == LOCAL and (job := _jobs.get(assist_id)):
         job.seen = time.monotonic()
     feed = _feeds.get(assist_id)
+    if who == LOCAL and barred(assist_id):
+        return
     if feed is None or _watching(assist_id) is None:
         return
     if who in feed.wants:
@@ -139,6 +163,29 @@ def seen(assist_id: str, who: str) -> None:
     else:  # 没说要看、直接来取别人开着的
         feed.wants[who] = _Want({"mode": "screen", **SPECS[who]}, time.monotonic())
         _poke(assist_id, feed)
+
+
+def barred(assist_id: str) -> str:
+    """分享收回以后，本机程序取不了画面的原因。"""
+    feed = _feeds.get(assist_id)
+    return feed.barred if feed else ""
+
+
+def drop(assist_id: str, share_id: int, gone: bool, reason: str) -> None:
+    """分享收回（gone）或改成只能看：靠它开的停下。只是改小的，看的那份留着。"""
+    def hit(by: Any, operate: bool) -> bool:
+        return by is not None and by.share_id == share_id and (gone or operate and by.level == "operate" and not by.mine)
+
+    live, job, feed = realtime.current(assist_id), _jobs.get(assist_id), _feeds.get(assist_id)
+    if job is not None and hit(job.by, True):
+        _halt(assist_id, reason)
+        if feed is not None:
+            feed.error = reason
+    if live is not None and live.purpose == "control" and hit(live.by, live.control):
+        live.stop(reason)
+    if feed is not None and hit(feed.by, False):
+        leave(assist_id, LOCAL)
+        feed.by, feed.barred, feed.error = None, reason, reason
 
 
 def leave(assist_id: str, who: str) -> None:
@@ -257,8 +304,8 @@ class ActFailed(LiveError):
 class _Job:
     """本机程序操作的一场。停了以后也留着，下一次 act 要用它说原因。"""
 
-    def __init__(self, window: str) -> None:
-        self.window = window
+    def __init__(self, window: str, by: Any = None) -> None:
+        self.window, self.by = window, by  # by 是替谁操作的（shares.Grant）
         self.seen = time.monotonic()
         self.begun = self.ours = False  # 开始去要了没有；是不是我们自己要停的
         self.live: Optional[Live] = None  # 开起来以后才有
@@ -284,13 +331,15 @@ def _switched_off() -> bool:
     return not (settings.feed_enabled and settings.feed_control)
 
 
-async def control(assist: Dict[str, Any], window: str, title: str) -> None:
+async def control(assist: Dict[str, Any], window: str, title: str, by: Any = None) -> None:
     """要操作一个窗口。马上返回，不等对方同意；不能开就抛 LiveError。只看的那场会被顶掉。"""
     assist_id, now, job = assist["id"], realtime.current(assist["id"]), _jobs.get(assist["id"])
     if why := (NOT_OPEN if _switched_off() else "") or _refusal(assist) or rules.refused(assist, "control"):
         raise LiveError(why)
     if broker.allow(assist_id)["control"] == "never":
         raise LiveError("对方没有给操作键盘鼠标的权限，只有对方自己能放开")
+    feed = _feeds.setdefault(assist_id, _Feed())
+    _turn_away(feed, assist_id, by, True)
     if job is not None and (not job.begun or (now is not None and now.purpose == "program")):
         if job.window != window:
             raise LiveError("正在操作另一个窗口，先停了再换")
@@ -300,8 +349,8 @@ async def control(assist: Dict[str, Any], window: str, title: str) -> None:
     if _lately(realtime.declined, assist_id) or _lately(realtime.declined_control, assist_id):
         raise LiveError("对方刚拒绝或停掉过，过几分钟再要")
     view = realtime.check_view({"mode": "window", "window": window, **SPECS[LOCAL]})
-    _feeds.setdefault(assist_id, _Feed()).error = ""
-    job = _jobs[assist_id] = _Job(window)
+    feed.by, feed.barred, feed.error = by, "", ""
+    job = _jobs[assist_id] = _Job(window, by)
     job.task = asyncio.create_task(_operate(assist, job, view, title))
     _tasks.add(job.task)
     job.task.add_done_callback(_tasks.discard)
@@ -324,11 +373,11 @@ def _halt(assist_id: str, reason: str) -> None:
 async def _operate(assist: Dict[str, Any], job: _Job, view: Dict[str, Any], title: str) -> None:
     """开一场，管到它停，开始和结束各记一条。"""
     job.begun = True
-    assist_id, asked, started = assist["id"], {"by": "GameSight", "window": job.window, "title": title}, False
+    assist_id, asked, started, who = assist["id"], {"by": "GameSight", "window": job.window, "title": title}, False, job.by.who if job.by else ""
     try:
-        live = await realtime.start(assist, view, True, title, "program", job.window)
+        live = await realtime.start(assist, view, True, title, "program", job.window, by=job.by)
         job.live, started, job.seen = live, True, time.monotonic()  # 等对方点同意的时间不算没人用
-        await _record(assist_id, "GameSight 开始操作", asked, "done")
+        await _record(assist_id, "GameSight 开始操作", asked, "done", who=who)
         while True:
             if _switched_off():  # 聊天里发起的那几项限制，live 自己会看
                 _halt(assist_id, NOT_OPEN)
@@ -346,14 +395,14 @@ async def _operate(assist: Dict[str, Any], job: _Job, view: Dict[str, Any], titl
     if not job.ours and _jobs.get(assist_id) is job and (feed := _feeds.get(assist_id)):
         feed.error = job.why
     if started:
-        await _record(assist_id, "GameSight 停止操作", {**asked, "steps": job.steps}, state, f"{job.why}。一共做了 {job.steps} 步")
+        await _record(assist_id, "GameSight 停止操作", {**asked, "steps": job.steps}, state, f"{job.why}。一共做了 {job.steps} 步", who)
     else:
-        await _record(assist_id, "GameSight 开始操作", asked, state, job.why)
+        await _record(assist_id, "GameSight 开始操作", asked, state, job.why, who)
 
 
-async def _record(assist_id: str, title: str, args: Dict[str, Any], state: str, text: str = "") -> None:
+async def _record(assist_id: str, title: str, args: Dict[str, Any], state: str, text: str = "", who: str = "") -> None:
     try:
-        await asyncio.to_thread(store.record, assist_id, "control", title, args, state, text)
+        await asyncio.to_thread(store.record, assist_id, "control", title, args, state, text, who)
     except Exception:
         logger.warning("[远程协助] 本机程序的操作没记上", exc_info=True)
 

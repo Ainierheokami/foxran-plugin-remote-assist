@@ -24,7 +24,7 @@ from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, Upd
 from app.conversation.store import get_history_store
 from app.logger import setup_logger
 
-from . import broker, config, feed, guard, limits, live, notify, program, rules, seal, store
+from . import broker, caller, config, feed, guard, limits, live, notify, program, rules, seal, shares, store
 
 logger = setup_logger(__name__)
 
@@ -148,7 +148,36 @@ async def create_assist(body: AssistCreate, user_id: str = Depends(get_current_u
 @router.get("/api/v1/remote-assist/{assist_id}")
 def show_assist(assist_id: str, origin: str = "", _: bool = Depends(require_auth)):
     assist = _found(assist_id)
-    return {**_shown(assist), **_pairing(assist, origin), "ops": store.ops(assist_id)}
+    return {**_shown(assist), **_pairing(assist, origin), "ops": store.ops(assist_id), "owner": shares.owner_name(assist), "shares": store.shares(assist_id)}
+
+
+class Share(BaseModel):
+    kind: Literal["person", "group"]
+    platform: str = Field(..., min_length=1, max_length=40)
+    target: str = Field(..., min_length=1, max_length=120, description="人是账号，群是群号")
+    name: str = Field("", max_length=40)
+    level: Literal["watch", "operate"] = "operate"
+
+
+@router.post("/api/v1/remote-assist/{assist_id}/shares")
+async def add_share(assist_id: str, body: Share, _: bool = Depends(require_auth)):
+    """分享给一个人或一个群；分享过的就改成新的 level。"""
+    assist = await asyncio.to_thread(_found, assist_id)
+    try:
+        await shares.add(assist, body.kind, body.platform, body.target, body.name, body.level, "网页")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (shares.CannotUse, store.Taken) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return await asyncio.to_thread(show_assist, assist_id, "", True)
+
+
+@router.delete("/api/v1/remote-assist/{assist_id}/shares/{share_id}")
+async def remove_share(assist_id: str, share_id: int, _: bool = Depends(require_auth)):
+    """收回，正在做的马上停。"""
+    if await shares.remove(assist_id, share_id, "网页") is None:
+        raise HTTPException(status_code=404, detail="已经收回了")
+    return await asyncio.to_thread(show_assist, assist_id, "", True)
 
 
 @router.post("/api/v1/remote-assist/{assist_id}/end")
@@ -630,8 +659,13 @@ class FeedAssist(BaseModel):
     id: str = Field(..., min_length=1, max_length=64)
 
 
+class FeedCaller(BaseModel):
+    ticket: str = Field(..., max_length=200)
+
+
 class FeedStart(FeedAssist):
     view: Optional[Dict[str, Any]] = None
+    ticket: Optional[str] = Field(None, max_length=200, description="她调用 MCP 时带的，按那个人的权限判；人自己在网页上点的不带")
 
 
 class FeedFrame(FeedAssist):
@@ -642,6 +676,7 @@ class FeedFrame(FeedAssist):
 class FeedControl(FeedAssist):
     window: str = Field(..., min_length=1, max_length=40)
     title: str = Field("", max_length=80)
+    ticket: Optional[str] = Field(None, max_length=200)
 
 
 class FeedAct(FeedAssist):
@@ -655,6 +690,25 @@ async def _feed_body(request: Request, model: Any, control: bool = False) -> Any
     if refused := await asyncio.to_thread(feed.closed, request, control):
         raise HTTPException(status_code=refused[0], detail=refused[1])
     return await _body(request, model)
+
+
+async def _by(ticket: Optional[str], assist_id: str, operate: bool) -> Optional[shares.Grant]:
+    if ticket is None:
+        return None
+    try:
+        return await asyncio.to_thread(caller.allowed, ticket, assist_id, operate)
+    except shares.CannotUse as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@client.post(f"{FEED}/caller")
+async def feed_caller(request: Request):
+    """这张票是替谁调用的，他现在能用什么。"""
+    body = await _feed_body(request, FeedCaller)
+    found = await asyncio.to_thread(caller.look_up, body.ticket)
+    if found is None:
+        raise HTTPException(status_code=404, detail=caller.UNKNOWN)
+    return found
 
 
 def _not_ready(now: live.Live) -> JSONResponse:
@@ -678,8 +732,9 @@ async def feed_list(request: Request):
 async def feed_start(request: Request):
     body = await _feed_body(request, FeedStart)
     assist = await asyncio.to_thread(_found, body.id)
+    by = await _by(body.ticket, body.id, False)
     try:
-        await feed.want(assist, feed.LOCAL, body.view)
+        await feed.want(assist, feed.LOCAL, body.view, by)
     except live.LiveError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     now = live.current(body.id)
@@ -692,8 +747,8 @@ async def feed_start(request: Request):
 async def feed_windows(request: Request):
     body = await _feed_body(request, FeedAssist)
     now = live.current(body.id)
-    if now is None:
-        raise HTTPException(status_code=409, detail="还没有画面，先 start")
+    if now is None or feed.barred(body.id):
+        raise HTTPException(status_code=409, detail=feed.barred(body.id) or "还没有画面，先 start")
     feed.seen(body.id, feed.LOCAL)
     try:
         screens, windows = await now.list_windows(using=False)
@@ -706,8 +761,8 @@ async def feed_windows(request: Request):
 async def feed_frame(request: Request):
     body = await _feed_body(request, FeedFrame)
     now = live.current(body.id)
-    if now is None:
-        raise HTTPException(status_code=404, detail=feed.error(body.id) or "现在没有画面，先 start")
+    if now is None or feed.barred(body.id):
+        raise HTTPException(status_code=404, detail=feed.barred(body.id) or feed.error(body.id) or "现在没有画面，先 start")
     feed.seen(body.id, feed.LOCAL)
     if now.state != "ready" or now.frame is None:
         return _not_ready(now)
@@ -717,6 +772,8 @@ async def feed_frame(request: Request):
         if (newer := live.current(body.id)) is not None:
             return _not_ready(newer)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if why := feed.barred(body.id):  # 等画面的时候收回了
+        raise HTTPException(status_code=404, detail=why)
     paused = {"X-Paused": now.paused} if now.paused else {}
     if frame is None:
         return Response(status_code=204, headers={**_PRIVATE, **paused})
@@ -738,8 +795,9 @@ async def feed_stop(request: Request):
 async def feed_control(request: Request):
     body = await _feed_body(request, FeedControl, control=True)
     assist = await asyncio.to_thread(_found, body.id)
+    by = await _by(body.ticket, body.id, True)
     try:
-        await feed.control(assist, body.window, body.title.strip() or "操作这个窗口")
+        await feed.control(assist, body.window, body.title.strip() or "操作这个窗口", by)
     except live.LiveError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     now = live.current(body.id)

@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS ops (
   args TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, done_at REAL, text TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, info TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL, last_seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS shares (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, assist_id TEXT NOT NULL, kind TEXT NOT NULL, platform TEXT NOT NULL, target TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '', level TEXT NOT NULL, by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, UNIQUE(assist_id, kind, platform, target));
+CREATE TABLE IF NOT EXISTS shown (assist_id TEXT NOT NULL, session_id TEXT NOT NULL, share_id INTEGER NOT NULL, PRIMARY KEY(assist_id, session_id, share_id));
 CREATE INDEX IF NOT EXISTS ops_assist ON ops(assist_id, created_at);
 CREATE INDEX IF NOT EXISTS assists_session ON assists(session_id);
 """
@@ -46,6 +50,8 @@ _ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''", "starter": "TEXT NOT NULL DEF
           "timed_out": "INTEGER NOT NULL DEFAULT 0",
           # 配对码算出来的钥匙，连上就删；这次连接的钥匙；对方请求编到第几个了
           "code_key": "TEXT NOT NULL DEFAULT ''", "link": "TEXT NOT NULL DEFAULT ''", "link_n": "INTEGER NOT NULL DEFAULT 0"}
+_ADDED_OPS = {"who": "TEXT NOT NULL DEFAULT ''"}  # 分享来的是谁让做的；主人自己的是空的
+MAX_SHARES = 50
 # 不往外给的列：两个哈希，第 1 版留在库里的权限（现在只由对方的程序决定），和叫醒她用的几项
 _HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out", "code_key", "link", "link_n")
 
@@ -92,10 +98,11 @@ def _connect() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(_SCHEMA)
-    have = {row["name"] for row in db.execute("PRAGMA table_info(assists)")}
-    for column, kind in _ADDED.items():
-        if column not in have:
-            db.execute(f"ALTER TABLE assists ADD COLUMN {column} {kind}")
+    for table, added in (("assists", _ADDED), ("ops", _ADDED_OPS)):
+        have = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        for column, kind in added.items():
+            if column not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     return db
 
 
@@ -145,7 +152,13 @@ def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
     now = time.time()
     db.execute("UPDATE assists SET state='ended', ended_at=?, end_reason=?, code_hash=NULL, code_key='' WHERE id=? AND state!='ended'", (now, reason, assist_id))
     _codes.pop(assist_id, None)
+    _unshare(db, assist_id)
     db.execute("UPDATE ops SET state='cancelled', done_at=?, text='协助已经结束' WHERE assist_id=? AND state IN ('queued','sent')", (now, assist_id))
+
+
+def _unshare(db: sqlite3.Connection, assist_id: str) -> None:
+    for table in ("shares", "shown"):
+        db.execute(f"DELETE FROM {table} WHERE assist_id=?", (assist_id,))
 
 
 _codes: Dict[str, str] = {}  # 等着连接的配对码，给网页一直显示。只在内存里，不落盘，重启就没了
@@ -353,10 +366,71 @@ def earlier(assist: Dict[str, Any], limit: int = 3) -> List[Dict[str, Any]]:
     return [{**item, "ops": ops(item["id"])} for row in rows if (item := _assist(row))]
 
 
+# ---- 分享给谁了 ----
+
+def share(assist_id: str, kind: str, platform: str, target: str, name: str, level: str, by: str) -> Optional[Dict[str, Any]]:
+    """加一个，或者改能做到哪一步。协助已经结束返回 None。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        others = db.execute("SELECT COUNT(*) FROM shares WHERE assist_id=? AND NOT (kind=? AND platform=? AND target=?)", (assist_id, kind, platform, target)).fetchone()[0]
+        if others >= MAX_SHARES:
+            raise Taken(f"一次协助最多分享给 {MAX_SHARES} 个")
+        row = db.execute("INSERT INTO shares(assist_id,kind,platform,target,name,level,by,created_at) SELECT id,?,?,?,?,?,?,? FROM assists WHERE id=? AND state!='ended' "
+                         "ON CONFLICT(assist_id,kind,platform,target) DO UPDATE SET level=excluded.level, by=excluded.by, "
+                         "name=CASE excluded.name WHEN '' THEN name ELSE excluded.name END RETURNING *",
+                         (kind, platform, target, name, level, by, time.time(), assist_id)).fetchone()
+    return dict(row) if row else None
+
+
+def unshare(assist_id: str, share_id: int) -> Optional[tuple[Dict[str, Any], List[str]]]:
+    """收回一个，返回它和看过内容的会话。"""
+    with _lock, closing(_connect()) as db, db:
+        row = db.execute("DELETE FROM shares WHERE id=? AND assist_id=? RETURNING *", (share_id, assist_id)).fetchone()
+        seen = [item[0] for item in db.execute("DELETE FROM shown WHERE share_id=? AND assist_id=? RETURNING session_id", (share_id, assist_id)).fetchall()]
+    return (dict(row), seen) if row else None
+
+
+def share_level(share_id: int) -> str:
+    """现在能做到哪一步；已经收回的是空的。"""
+    with _lock, closing(_connect()) as db:
+        row = db.execute("SELECT level FROM shares WHERE id=?", (share_id,)).fetchone()
+    return str(row["level"]) if row else ""
+
+
+def shares(assist_id: str) -> List[Dict[str, Any]]:
+    with _lock, closing(_connect()) as db:
+        return [dict(row) for row in db.execute("SELECT * FROM shares WHERE assist_id=? ORDER BY id", (assist_id,))]
+
+
+def live_shares() -> List[tuple[Dict[str, Any], Dict[str, Any]]]:
+    """连着的协助里所有的分享：(分享, 协助)。"""
+    with _lock, closing(_connect()) as db, db:
+        if db.execute("SELECT 1 FROM shares LIMIT 1").fetchone() is None:  # 每轮都要问，多半没有
+            return []
+        _expire(db)
+        rows = db.execute("SELECT shares.* FROM shares JOIN assists ON assists.id=assist_id WHERE state='connected' ORDER BY shares.id").fetchall()
+        assists = {row["id"]: _assist(row) for row in db.execute("SELECT * FROM assists WHERE state='connected'")}
+    return [(dict(row), found) for row in rows if (found := assists[row["assist_id"]])]
+
+
+def show_to(assist_id: str, session_id: str, share_id: int) -> None:
+    """记下这个会话要看到对方的内容了。"""
+    with _lock, closing(_connect()) as db, db:
+        if db.execute("SELECT 1 FROM shown WHERE assist_id=? AND session_id=? AND share_id=?", (assist_id, session_id, share_id)).fetchone() is None:
+            db.execute("INSERT INTO shown(assist_id,session_id,share_id) SELECT assist_id,?,id FROM shares WHERE id=? AND assist_id=?", (session_id, share_id, assist_id))
+
+
+def shown() -> Set[tuple[str, str]]:
+    """(协助, 会话)：靠分享看着对方内容的会话。"""
+    with _lock, closing(_connect()) as db:
+        return {(row["assist_id"], row["session_id"]) for row in db.execute("SELECT assist_id, session_id FROM shown")}
+
+
 def leave_session(session_id: str) -> None:
     """聊天删了，操作记录照样留到期满，只是没有对话可打开了。"""
     with _lock, closing(_connect()) as db, db:
         db.execute("UPDATE assists SET session_id='' WHERE session_id=?", (session_id,))
+        db.execute("DELETE FROM shown WHERE session_id=?", (session_id,))
 
 
 def purge() -> int:
@@ -379,30 +453,31 @@ def end(assist_id: str, reason: str) -> None:
 def delete(assist_id: str) -> None:
     with _lock, closing(_connect()) as db, db:
         db.execute("DELETE FROM ops WHERE assist_id=?", (assist_id,))
+        _unshare(db, assist_id)
         db.execute("DELETE FROM assists WHERE id=?", (assist_id,))
     shutil.rmtree(folder(assist_id), ignore_errors=True)
 
 
-def add_op(assist_id: str, kind: str, args: Dict[str, Any], title: str, reason: str, impact: str) -> str:
+def add_op(assist_id: str, kind: str, args: Dict[str, Any], title: str, reason: str, impact: str, who: str = "") -> str:
     op_id = uuid.uuid4().hex[:12]
     with _lock, closing(_connect()) as db, db:
         _expire(db)
-        added = db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at) "
-                           "SELECT ?,id,?,?,?,?,?,'queued',? FROM assists WHERE id=? AND state='connected'",
-                           (op_id, kind, title, reason, impact, json.dumps(args, ensure_ascii=False), time.time(), assist_id)).rowcount
+        added = db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at,who) "
+                           "SELECT ?,id,?,?,?,?,?,'queued',?,? FROM assists WHERE id=? AND state='connected'",
+                           (op_id, kind, title, reason, impact, json.dumps(args, ensure_ascii=False), time.time(), who, assist_id)).rowcount
     if not added:
         raise ValueError("协助已经结束，或者对方还没连上")
     return op_id
 
 
-def record(assist_id: str, kind: str, title: str, args: Dict[str, Any], state: str, text: str = "") -> str:
+def record(assist_id: str, kind: str, title: str, args: Dict[str, Any], state: str, text: str = "", who: str = "") -> str:
     """直接记一件已经有结果的（实时操控里做的），不经过排队，不会被 poll 当成要做的事取走。"""
     if state not in ("done", "failed", "refused"):
         raise ValueError("state 只能是 done、failed、refused")
     op_id, now = uuid.uuid4().hex[:12], time.time()
     with _lock, closing(_connect()) as db, db:
-        db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at,done_at,text) SELECT ?,id,?,?,'','',?,?,?,?,? FROM assists WHERE id=?",
-                   (op_id, kind, title[:80], json.dumps(args, ensure_ascii=False), state, now, now, text, assist_id))
+        db.execute("INSERT INTO ops(id,assist_id,kind,title,reason,impact,args,state,created_at,done_at,text,who) SELECT ?,id,?,?,'','',?,?,?,?,?,? FROM assists WHERE id=?",
+                   (op_id, kind, title[:80], json.dumps(args, ensure_ascii=False), state, now, now, text, who, assist_id))
     return op_id
 
 

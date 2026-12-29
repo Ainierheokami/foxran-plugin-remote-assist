@@ -75,6 +75,7 @@
             </dl>
             <p v-else class="text-sm text-muted-foreground">没连着，连上后才知道</p>
           </div>
+          <SharePanel v-if="detail.state !== 'ended'" :key="`share-${detail.id}`" :assist="detail" @changed="refresh" />
           <div v-if="detail.state !== 'waiting'">
             <h3 class="mb-2 text-sm font-medium">操作记录</h3>
             <p v-if="!detail.ops?.length" class="text-sm text-muted-foreground">还没有操作</p>
@@ -86,6 +87,7 @@
                     <span class="text-xs" :class="tone(op)">{{ opStatus(op) }}</span>
                   </summary>
                   <div class="mt-2 space-y-2 text-xs">
+                    <p v-if="op.who">{{ op.who }} 让做的</p>
                     <p v-if="op.reason">原因：{{ op.reason }}</p>
                     <p v-if="op.impact">影响：{{ op.impact }}</p>
                     <p v-if="did(op)">{{ did(op) }}</p>
@@ -120,6 +122,7 @@ import AssistCreate from './AssistCreate.vue'
 import DevicePanel from './DevicePanel.vue'
 import LiveView from './LiveView.vue'
 import PairCard from './PairCard.vue'
+import SharePanel from './SharePanel.vue'
 import { failureReason, useRouter } from '../host'
 import { allowed, assistImage, assistReport, deleteAssist, did, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
 
@@ -158,7 +161,7 @@ const ago = (time: number) => {
 const clock = (time: number) => new Date(time * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const tone = (op: AssistOp) => op.state === 'done' ? 'text-green-600' : ['failed', 'refused'].includes(op.state) ? 'text-destructive' : ['queued', 'sent'].includes(op.state) ? 'text-amber-600' : 'text-muted-foreground'
 function describe(item: Assist) {
-  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? `已连接 · ${{ watch: '正在看画面', control: '正在操控', program: '程序在操作' }[item.live.purpose]}` : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
+  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? `已连接 · ${{ watch: '正在看画面', control: '正在操控', program: '程序在操作' }[item.live.purpose]}${item.live.who ? `（${item.live.who}）` : ''}` : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
   return [state, item.info.os].filter(Boolean).join(' · ')
 }
 

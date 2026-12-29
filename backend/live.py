@@ -302,7 +302,8 @@ class Live:
         self.control = control
         self.purpose = purpose  # control 是 agent 开的；watch 是只看的，program 是本机程序在操作，这两种什么时候停由 feed.py 管
         self.only = only  # 只能操作这一个窗口，由对方的程序强制
-        self.no_control = ""  # 设置里不让动键鼠时的原因
+        self.no_control = ""  # 设置里不让动键鼠、只分享了看时的原因
+        self.by: Any = None  # 谁要开的（shares.Grant）；网页和本机程序不带票据的没有
         self.title = title
         self.state = "calling"  # calling 等客户端来连 / asking 等对方同意 / ready / lost 断线 / ended
         self.paused = ""
@@ -595,7 +596,10 @@ class Live:
             except Exception:
                 logger.warning("[远程协助] 查协助状态失败", exc_info=True)
                 continue
-            if assist is None or assist["state"] != "connected":
+            by = self.by
+            if by is not None and (why := await asyncio.to_thread(by.lost, self.control)):
+                self._end(why)
+            elif assist is None or assist["state"] != "connected":
                 self._end((assist or {}).get("end_reason") or "协助已经结束")
             else:
                 self.follow_rules(assist)
@@ -777,7 +781,8 @@ def current(assist_id: str) -> Optional[Live]:
 def showing(assist_id: str) -> Optional[Dict[str, Any]]:
     """给网页看的：正在操控就说在做什么。"""
     live = _lives.get(assist_id)
-    return {"id": live.id, "state": live.state, "doing": live.doing, "paused": live.paused, "control": live.control, "purpose": live.purpose} if live is not None else None
+    return {"id": live.id, "state": live.state, "doing": live.doing, "paused": live.paused, "control": live.control, "purpose": live.purpose,
+            "who": live.by.who if live.by is not None else ""} if live is not None else None
 
 
 def live_for(assist_id: str) -> Optional[Dict[str, Any]]:
@@ -812,8 +817,9 @@ async def shutdown() -> None:
         await asyncio.sleep(0.2)
 
 
-async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control", only: str = "") -> Live:
-    """开一场，等到对方同意、第一张画面到了才返回。设置里不让动键鼠的，开成只看的，和对方只让看一样。"""
+async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, control: bool = True, title: str = "", purpose: str = "control", only: str = "",
+                by: Any = None) -> Live:
+    """开一场，等到对方同意、第一张画面到了才返回。设置里不让动键鼠的、分享来只能看的，开成只看的，和对方只让看一样。by 是谁要开的（shares.Grant）。"""
     view = check_view(view)
     if assist["state"] != "connected":
         raise LiveError("协助已经结束，或者对方还没连上")
@@ -824,15 +830,17 @@ async def start(assist: Dict[str, Any], view: Optional[Dict[str, Any]] = None, c
         raise LiveError("对方的电脑没连着（可能睡眠了、断网了，或者关了窗口）")
     if why := rules.refused(assist, "screenshot"):
         raise LiveError(why)
-    no_control = rules.refused(assist, "control")
+    no_control = rules.refused(assist, "control") or ("主人只分享了看，没分享操作" if by is not None and by.level != "operate" else "")
     if broker.allow(assist["id"])["screenshot"] == "never":
         more = "" if no_control else "，要操作再加 control"
         raise LiveError(f"对方没有给看屏幕的权限，只有对方自己能放开。真需要就用 remote_computer 的 request 去请（want 写 screenshot{more}）")
-    if before is not None:  # 从这里到登记新的之间不能有 await，不然别人会插进来
+    if by is not None and (why := by.lost(control and not no_control)):  # 从这里到登记新的之间不能有 await：刚收回的停不到，别人也会插进来
+        raise LiveError(why)
+    if before is not None:
         before.replaced = True
         before.stop("协助人要开始操控，换成新的一场")
     live = _lives[assist["id"]] = Live(assist["id"], view, control and not no_control, " ".join(title.split())[:80], purpose, only)
-    live.no_control = no_control
+    live.no_control, live.by = no_control, by
     broker.wake(assist["id"])
     try:
         if not await live._until(lambda: live.state != "calling", CALL_SECONDS):

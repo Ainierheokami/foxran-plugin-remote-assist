@@ -21,9 +21,9 @@ _sweeping = None
 
 # 实时操控单独放在两个文件里，在就接上
 _HERE = Path(__file__).resolve().parent / "backend"
-live = feed = None
+live = feed = caller = None
 if (_HERE / "live.py").is_file():
-    from .backend import feed, live
+    from .backend import caller, feed, live
 
     router.include_router(live.router)
 if (_HERE / "control_tool.py").is_file():
@@ -40,9 +40,7 @@ async def _session_released(session_id: str) -> None:
     if await asyncio.to_thread(get_history_store().get_session, session_id) is not None:
         return
     await asyncio.to_thread(guard.forget, session_id)
-    if assist is None:
-        return
-    if assist["state"] != "ended":
+    if assist is not None and assist["state"] != "ended":
         await broker.end(assist["id"], "会话已删除")
     await asyncio.to_thread(store.leave_session, session_id)
 
@@ -61,6 +59,7 @@ async def enable() -> None:
     from app.api.debug_tokens import register_debug_route
     from app.api.public_paths import register_public_get_prefix, register_public_webhook
     from app.council.helper import register_kit
+    from app.mcp.call_meta import register_call_meta
     from app.projects.environments import register_place
     from app.runtime.session_resources import register_release_hook
 
@@ -68,6 +67,8 @@ async def enable() -> None:
     guard.start()  # 最先：没拦上就不要启用
     if live is not None:
         broker.live_for, broker.end_live = live.live_for, feed.end_for
+        broker.drop_live = feed.drop
+        register_call_meta(caller.meta, owner=OWNER)
     register_public_webhook(CLIENT, owner=OWNER)
     await asyncio.to_thread(config.ensure_token)
     register_public_webhook(FEED, owner=OWNER)  # 只放 POST、只放下面一段；每个入口自己验令牌
@@ -87,11 +88,12 @@ async def enable() -> None:
 async def disable() -> None:
     from app.api import debug_tokens, public_paths
     from app.council.helper import unregister_kits
+    from app.mcp.call_meta import unregister_call_meta
     from app.projects import environments
     from app.runtime.session_resources import unregister_release_hook
 
     global _sweeping
-    for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, debug_tokens.unregister_debug_routes, unregister_release_hook):
+    for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, unregister_call_meta, debug_tokens.unregister_debug_routes, unregister_release_hook):
         unregister(OWNER)
     if _sweeping is not None:
         _sweeping.cancel()
@@ -99,6 +101,7 @@ async def disable() -> None:
     notify.stop()
     guard.stop()
     if live is not None:
+        caller.clear()
         await feed.shutdown()
     await broker.close()
 

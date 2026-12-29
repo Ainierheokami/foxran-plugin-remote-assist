@@ -1,0 +1,79 @@
+"""MCP 调用带的票据：让本机程序（GameSight）知道这一次是替谁调用的。
+
+票据只在内存里，随机、十分钟作废，只对应那一轮的会话和说话的人；他能用什么每次来问都现算。票据不写日志。
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+from collections import OrderedDict
+from typing import Any, Dict, Optional
+
+from . import config, rules, shares
+from .feed import NOT_OPEN
+from .rules import Turn
+from .shares import CannotUse, Grant
+
+KEY = "foxran/caller"
+KEEP_SECONDS = 600.0
+MOST = 5000
+UNKNOWN = "认不出是替谁调用的（票据过期了，或者不是这里发的），让她重新调用一次"
+
+_tickets: "OrderedDict[str, tuple[float, Turn]]" = OrderedDict()
+
+
+def meta(session_ctx: Any, _server: str, _tool: str) -> Optional[Dict[str, str]]:
+    """宿主每次调用 MCP 工具都来问要附带什么。"""
+    if not config.load_config().feed_enabled:
+        return None
+    now = time.monotonic()
+    while _tickets and (len(_tickets) >= MOST or next(iter(_tickets.values()))[0] <= now):
+        _tickets.popitem(last=False)
+    ticket = secrets.token_urlsafe(24)
+    _tickets[ticket] = (now + KEEP_SECONDS, rules.turn_of(session_ctx))
+    return {KEY: ticket}
+
+
+def clear() -> None:
+    _tickets.clear()
+
+
+def _turn(ticket: str) -> Optional[Turn]:
+    until, turn = _tickets.get(ticket, (0.0, None))
+    return turn if until > time.monotonic() else None
+
+
+def _why(grant: Grant, operate: bool) -> str:
+    """这台电脑现在不能看（operate 是不能操作）的原因；能就是空的。对方那边给没给另算，开的时候会说。"""
+    if why := rules.refused(grant.assist, "screenshot"):
+        return why
+    if not operate:
+        return ""
+    if grant.level != "operate":
+        return "主人只分享了看，没分享操作"
+    settings = config.load_config()
+    return rules.refused(grant.assist, "control") or ("" if settings.feed_control else NOT_OPEN)
+
+
+def look_up(ticket: str) -> Optional[Dict[str, Any]]:
+    """这张票是谁的、现在能用什么；不认识的返回 None。"""
+    if (turn := _turn(ticket)) is None:
+        return None
+    # 接下来画面和字会经 MCP 到她那里，先标上防护
+    usable = [shares.shown(grant) for grant in shares.grants(turn) if grant.assist["state"] == "connected"]
+    return {"name": turn.name, "local": rules.local(turn), "assists": [
+        {"id": grant.assist["id"], "name": grant.assist["name"], "watch": not _why(grant, False), "operate": not _why(grant, True),
+         "why": _why(grant, False) or _why(grant, True)} for grant in usable]}
+
+
+def allowed(ticket: str, assist_id: str, operate: bool) -> Grant:
+    """拿着这张票能不能看（operate 是操作）这一台，不能就抛 CannotUse。"""
+    if (turn := _turn(ticket)) is None:
+        raise CannotUse(UNKNOWN)
+    grant = next((item for item in shares.grants(turn) if item.assist["id"] == assist_id), None)
+    if grant is None:
+        raise CannotUse("这台电脑不是让她来做的这个人的，主人也没有分享给他")
+    if why := _why(grant, operate):
+        raise CannotUse(why)
+    return shares.shown(grant)

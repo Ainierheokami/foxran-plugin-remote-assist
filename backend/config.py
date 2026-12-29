@@ -41,6 +41,7 @@ class RemoteAssistConfig(BaseModel):
     chat_start: Literal["off", "admin", "listed", "anyone"] = "admin"  # 谁能让她在聊天里发起
     chat_people: List[str] = []  # listed 时除了超管还有谁，写成 平台:账号
     chat_kinds: List[Literal["folder", "screenshot", "run", "write_file", "control"]] = list(KINDS)
+    share: Literal["owner", "admin"] = "owner"  # 谁能把一次协助分享给别人
     owner_only: bool = True  # 超管在群里发起的也搬到私聊里做，只听他一个人的；不是超管发起的一直这样
     max_open: int = 20
     max_connected: int = 10
@@ -52,6 +53,8 @@ class RemoteAssistConfig(BaseModel):
     feed_token: str = Field("", repr=False)
     feed_lan: bool = False
     feed_control: bool = False
+    local_use: Literal["admin", "listed", "anyone"] = "admin"  # 聊天里谁能让她用这台服务器上的 GameSight
+    local_people: List[str] = []
 
     def shown_operator(self) -> str:
         return self.operator or "Foxran 助手"
@@ -82,7 +85,7 @@ def load_config() -> RemoteAssistConfig:
         except Exception as exc:
             # 手改写错了不能反而放宽：聊天里发起的全关，别的用默认值
             logger.warning("读取 %s 失败，聊天里发起的协助先全关掉，别的用默认值：%s", path, exc)
-            _read = (key, RemoteAssistConfig(chat_start="off", chat_kinds=[]))
+            _read = (key, RemoteAssistConfig(chat_start="off", chat_kinds=[], share="admin"))
     return _read[1].model_copy()
 
 
@@ -106,11 +109,22 @@ def _site_problem(url: str) -> str:
     return ""
 
 
-def _person(text: str) -> str:
+def person(text: str) -> str:
+    """「平台:账号」写整齐，写得不对就抛 ValueError。"""
     platform, _, account = (part.strip() for part in text.partition(":"))
-    if not platform or not account or any(char.isspace() for char in platform + account):
-        raise ValueError(f"名单里的「{text.strip()[:60]}」写得不对，要写成 平台:账号，比如 onebot:12345")
+    if not platform or not account or len(text) > 200 or any(char.isspace() or not char.isprintable() for char in platform + account):
+        raise ValueError(f"「{text.strip()[:60]}」写得不对，要写成 平台:账号，比如 onebot:12345")
     return f"{platform.lower()}:{account}"
+
+
+def _people(names: List[str], what: str) -> List[str]:
+    try:
+        names = list(dict.fromkeys(map(person, filter(str.strip, names))))
+    except ValueError as exc:
+        raise ValueError(f"{what}名单里的{exc}") from exc
+    if len(names) > MAX_PEOPLE:
+        raise ValueError(f"{what}名单最多 {MAX_PEOPLE} 个")
+    return names
 
 
 def validate(raw: dict) -> RemoteAssistConfig:
@@ -132,9 +146,8 @@ def validate(raw: dict) -> RemoteAssistConfig:
     cfg.chat_kinds = [kind for kind in KINDS if kind in cfg.chat_kinds]
     if "control" in cfg.chat_kinds and "screenshot" not in cfg.chat_kinds:
         raise ValueError("要能操作键盘鼠标，得同时能看屏幕")
-    cfg.chat_people = list(dict.fromkeys(map(_person, filter(str.strip, cfg.chat_people))))
-    if len(cfg.chat_people) > MAX_PEOPLE:
-        raise ValueError(f"能发起的名单最多 {MAX_PEOPLE} 个")
+    cfg.chat_people = _people(cfg.chat_people, "能发起的")
+    cfg.local_people = _people(cfg.local_people, "能用本机的")
     for key, (label, low, high) in LIMITS.items():
         if not low <= getattr(cfg, key) <= high:
             raise ValueError(f"「{label}」是 {low} 到 {high}")
