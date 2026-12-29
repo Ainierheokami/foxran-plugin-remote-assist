@@ -130,9 +130,9 @@ def check_view(view: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 # 动作 -> (必填, 可选)
 _STEPS = {
-    "move": ({"x", "y"}, {"ms"}), "click": (set(), {"x", "y", "button", "count"}),
+    "move": (set(), {"x", "y", "part", "ms"}), "click": (set(), {"x", "y", "part", "button", "count"}),
     "down": (set(), {"button"}), "up": (set(), {"button"}), "drag": ({"path"}, {"ms", "button"}),
-    "scroll": ({"x", "y"}, {"dx", "dy"}), "type": ({"text"}, {"cps"}), "key": ({"keys"}, {"ms"}),
+    "scroll": (set(), {"x", "y", "part", "dx", "dy"}), "type": ({"text"}, {"cps"}), "key": ({"keys"}, {"ms"}),
     "wait": ({"ms"}, set()), "until_change": ({"rect"}, {"ms"}),
 }
 _STEP_RANGES = {"ms": (0, MAX_ACT_MS), "count": (1, 3), "cps": (1, 500), "dx": (-100, 100), "dy": (-100, 100)}
@@ -152,6 +152,12 @@ def _bad_step(step: Any, w: int, h: int) -> str:
         return f"{do} 没有 {'、'.join(sorted(extra))} 这个参数"
     if ("x" in step) != ("y" in step):
         return "x、y 要么都写，要么都不写"
+    if "part" in step and (not isinstance(step["part"], int) or isinstance(step["part"], bool) or not 0 < step["part"] < 2 ** 31):
+        return "part 是 parts 列出来的控件编号"
+    if "part" in step and "x" in step:
+        return "part 和 x、y 只写一样"
+    if do in ("move", "scroll") and "part" not in step and "x" not in step:
+        return f"{do} 要写 part，或者 x、y"
     for key, (low, high) in _STEP_RANGES.items():
         if key in step and not (_number(step[key]) and low <= step[key] <= high):
             return f"{key} 是 {low} 到 {high}"
@@ -200,6 +206,11 @@ def check_steps(steps: Any, w: int, h: int) -> float:
     if total > MAX_ACT_MS:
         raise LiveError(f"这一串加起来约 {total / 1000:.0f} 秒，一次最多 {MAX_ACT_MS // 1000} 秒，分成几次。这一串都没有做")
     return total
+
+
+def by_part(steps: Sequence[Dict[str, Any]]) -> bool:
+    """整串都不看图上的坐标：有按控件点的，别的也都不带位置。"""
+    return any("part" in step for step in steps) and not any("x" in step or "path" in step or "rect" in step for step in steps)
 
 
 def scale_steps(steps: Sequence[Dict[str, Any]], kx: float, ky: float) -> List[Dict[str, Any]]:
@@ -257,6 +268,9 @@ class Live:
         self.refused = False
         self.screens: List[Dict[str, Any]] = []
         self.windows: List[Dict[str, Any]] = []
+        self.can: List[str] = []  # 对方的程序会哪些后来加的本事
+        self.names: Dict[int, str] = {}  # 最近列过的控件叫什么，写记录用
+        self.doing = self.title
         self.frame: Optional[Frame] = None
         self.recent: Deque[Frame] = deque(maxlen=60)  # 只有位置和时间，不带图
         self._view_from = 0  # 从第几帧起是现在的画面范围
@@ -276,6 +290,11 @@ class Live:
         """最新的画面。给了 after 就等到画面和它不一样；等不到返回 None。"""
         self._used = time.monotonic()
         return self.frame if await self._until(lambda: self._fresh(after), timeout) else None
+
+    async def watch(self, after: int, timeout: float) -> Optional[Frame]:
+        """给网页上旁观的人：内容和第 after 帧不同了就给。不算“有人在用”，不会因为开着网页就一直占着对方。"""
+        fresh = lambda: self.frame is not None and self.frame.pic != after
+        return self.frame if await self._until(fresh, timeout) else None
 
     def same_view(self, frame: Frame) -> bool:
         """这张图拍的是不是现在的画面范围。"""
@@ -308,18 +327,23 @@ class Live:
             frame = newer
         return frame, False
 
-    def send_act(self, steps: Sequence[Dict[str, Any]], on: Frame) -> "asyncio.Future[Done]":
+    def send_act(self, steps: Sequence[Dict[str, Any]], on: Optional[Frame]) -> "asyncio.Future[Done]":
         """发出去就回来，结果在返回的 Future 里；它一定会有结果，不会一直挂着。"""
         link = self._ready()
         if not self.control:
             raise LiveError("这一场对方只让看，没让动键盘鼠标")
         if self.paused:
             raise LiveError(PAUSED[self.paused])
-        if not self.same_view(on):
-            raise LiveError("画面范围已经换了，这些坐标是旧图上的，看了新图再做")
-        spent = check_steps(steps, on.w, on.h)
-        number, now = on.n, time.monotonic()
-        if now - on.got > FRAME_MEMORY_SECONDS:
+        now = time.monotonic()
+        if on is None:
+            spent, number = check_steps(steps, 0, 0), 0
+            if not by_part(steps):
+                raise LiveError("还没看过画面，不能写坐标，先 look")
+        else:
+            if not self.same_view(on):
+                raise LiveError("画面范围已经换了，这些坐标是旧图上的，看了新图再做")
+            spent, number = check_steps(steps, on.w, on.h), on.n
+        if on is not None and now - on.got > FRAME_MEMORY_SECONDS:
             # 想得太久，对方已经不记得那一帧了。画面一直没变的话，用最新的帧号是一回事
             if self.frame is None or self.frame.pic != on.pic:
                 raise LiveError("那张图太旧了，画面后来变过。先看新的画面再做")
@@ -334,7 +358,7 @@ class Live:
         link.send(t="act", seq=self._seq, on=number, steps=list(steps))
         return future
 
-    async def act(self, steps: Sequence[Dict[str, Any]], on: Frame, wait: bool = True) -> Union[Done, "asyncio.Future[Done]"]:
+    async def act(self, steps: Sequence[Dict[str, Any]], on: Optional[Frame], wait: bool = True) -> Union[Done, "asyncio.Future[Done]"]:
         """做一串动作。wait 为假时不等做完，返回 Future。等的过程中被取消，对方那边也会停手、松开按键。"""
         future = self.send_act(steps, on)
         if not wait:
@@ -369,8 +393,24 @@ class Live:
             await self._ask("windows")
         return self.screens, self.windows
 
+    async def list_parts(self, window: str = "") -> Dict[str, Any]:
+        """一个窗口里的按钮、输入框、文字。不写窗口就是最前面的。"""
+        self._ready()
+        if "parts" not in self.can:
+            raise LiveError("对方的程序版本旧，还不会读控件，只能看图操作。要用的话请对方重新下载最新的程序")
+        async with self._turn:
+            answer = await self._ask("parts", **({"window": window} if window else {}))
+        if answer.get("ok") is not True:
+            raise LiveError(f"读不到控件：{answer['text'] or '对方的程序没说原因'}")
+        for part in answer["parts"]:
+            self.names[part["n"]] = part["name"]
+        while len(self.names) > 2000:
+            del self.names[next(iter(self.names))]
+        return answer
+
     def status(self, text: str) -> None:
         """对方状态条上的一句话。"""
+        self.doing = " ".join(text.split())[:80]
         if self._link is not None and self.state == "ready":
             self._link.send(t="status", text=" ".join(text.split())[:40])
 
@@ -522,6 +562,8 @@ class Live:
         if kind == "ready" and self.state == "asking":
             self.state, self.control = "ready", self.control and message.get("control") is True
             self._list(message)
+            can = message.get("can")
+            self.can = [item for item in can if isinstance(item, str)][:20] if isinstance(can, list) else []
         elif kind == "refused":
             self._end(_words(message) or "没说原因", refused=True)
         elif kind == "bye":
@@ -547,6 +589,8 @@ class Live:
         elif kind == "windows":
             self._list(message)
             self._reply("windows", {})
+        elif kind == "parts":
+            self._reply("parts", _parts(message) if message.get("ok") is True else {"ok": False, "text": _words(message)})
         self._ring()
 
     def _list(self, message: Dict[str, Any]) -> None:
@@ -558,6 +602,23 @@ class Live:
 def _words(message: Dict[str, Any]) -> str:
     text = message.get("text")
     return " ".join(text.split())[:200] if isinstance(text, str) else ""
+
+
+def _line(value: Any, most: int) -> str:
+    return " ".join(value.split())[:most] if isinstance(value, str) else ""
+
+
+def _parts(message: Dict[str, Any]) -> Dict[str, Any]:
+    """只留认得的几样，长短都收住。"""
+    kept: List[Dict[str, Any]] = []
+    items = message.get("parts")
+    for item in items[:300] if isinstance(items, list) else []:
+        number = item.get("n") if isinstance(item, dict) else None
+        if not isinstance(number, int) or isinstance(number, bool) or not 0 < number < 2 ** 31:
+            continue
+        kept.append({"n": number, "type": _line(item.get("type"), 20), "name": _line(item.get("name"), 100), "value": _line(item.get("value"), 200),
+                     **{key: item[key] for key in ("on", "open", "off", "focus", "password") if isinstance(item.get(key), bool)}})
+    return {"ok": True, "title": _line(message.get("title"), 80), "parts": kept, "more": message.get("more") is True}
 
 
 def _json(text: Union[str, bytes], limit: int) -> Dict[str, Any]:
@@ -597,6 +658,12 @@ _greeting: Dict["asyncio.Task[Optional[Live]]", str] = {}  # 正在核对的连�
 def current(assist_id: str) -> Optional[Live]:
     """正在进行的那一场。"""
     return _lives.get(assist_id)
+
+
+def showing(assist_id: str) -> Optional[Dict[str, Any]]:
+    """给网页看的：正在操控就说在做什么。"""
+    live = _lives.get(assist_id)
+    return {"id": live.id, "state": live.state, "doing": live.doing, "paused": live.paused, "control": live.control} if live is not None else None
 
 
 def live_for(assist_id: str) -> Optional[Dict[str, Any]]:

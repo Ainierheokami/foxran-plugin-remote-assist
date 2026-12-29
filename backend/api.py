@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
@@ -20,7 +20,7 @@ from app.api.endpoints.auth import get_current_user_id, require_auth
 from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
 from app.logger import setup_logger
 
-from . import broker, config, guard, limits, notify, program, store
+from . import broker, config, guard, limits, live, notify, program, store
 
 logger = setup_logger(__name__)
 
@@ -65,7 +65,7 @@ TOO_MANY = "同时进行的协助太多了。先到网页「远程协助」结�
 
 def _shown(assist: Dict[str, Any]) -> Dict[str, Any]:
     allow = broker.allow(assist["id"]) if broker.online(assist) else None  # 没连着时说不准对方给了什么
-    return {**assist, "allow": allow, "online": broker.online(assist)}
+    return {**assist, "allow": allow, "online": broker.online(assist), "live": live.showing(assist["id"])}
 
 
 def _found(assist_id: str) -> Dict[str, Any]:
@@ -179,6 +179,40 @@ def assist_image(assist_id: str, op_id: str, _: bool = Depends(require_auth)):
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="没有这张图")
     return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+# ---- 旁观 ----
+
+WATCH_SECONDS = 8.0
+
+
+@router.get("/api/v1/remote-assist/{assist_id}/live/frame")
+async def watch_live(assist_id: str, after: int = 0, _: bool = Depends(require_auth)):
+    """对方屏幕现在的样子：内容和第 after 帧不同了就给，等不到回 204。只看，不存。"""
+    now = live.current(assist_id)
+    if now is None:
+        raise HTTPException(status_code=404, detail="现在没有在实时操控")
+    try:
+        frame = await now.watch(after, WATCH_SECONDS)
+    except live.LiveError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    if frame is None:
+        return Response(status_code=204, headers=headers)
+    headers["X-Frame"] = str(frame.pic)
+    if frame.cursor:
+        headers["X-Cursor"] = f"{frame.cursor[0] / frame.w:.4f},{frame.cursor[1] / frame.h:.4f}"
+    return Response(frame.jpeg, media_type="image/jpeg", headers=headers)
+
+
+@router.post("/api/v1/remote-assist/{assist_id}/live/stop")
+async def stop_live(assist_id: str, _: bool = Depends(require_auth)):
+    """只停实时操控，协助还连着。"""
+    now = live.current(assist_id)
+    if now is None:
+        raise HTTPException(status_code=404, detail="现在没有在实时操控")
+    now.stop("协助人在网页上叫停了，先问清楚再决定要不要接着做")
+    return {"ok": True}
 
 
 # ---- 设置 ----

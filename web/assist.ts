@@ -12,8 +12,11 @@ export interface Assist {
   id: string; name: string; operator: string; minutes: number; session_id: string; device_id: string; allow: Record<string, Level> | null
   state: 'waiting' | 'connected' | 'ended'; online: boolean; info: Record<string, string>
   created_at: number; code_expires: number; connected_at: number | null; ends_at: number | null; ended_at: number | null; end_reason: string
-  ops?: AssistOp[]
+  ops?: AssistOp[]; live: AssistLive | null
 }
+
+/** 正在进行的实时操控。 */
+export interface AssistLive { id: string; state: 'calling' | 'asking' | 'ready' | 'lost'; doing: string; paused: string; control: boolean }
 
 /** 对方的电脑。客户端带着随机编号来，所以下次还认得。 */
 export interface AssistDevice { id: string; name: string; info: Record<string, string>; created_at: number; last_seen: number; assists: number }
@@ -49,6 +52,17 @@ export async function assistImage(id: string, op: string): Promise<Blob> {
   return (await api.get(`/v1/remote-assist/${id}/images/${op}`, { responseType: 'blob' })).data
 }
 
+/** 对方屏幕现在的样子。after 是手上那张的编号，没变就等一会儿，等不到返回空。 */
+export async function liveFrame(id: string, after: number): Promise<{ image: Blob; frame: number; cursor?: [number, number] } | null> {
+  const got = await api.get(`/v1/remote-assist/${id}/live/frame`, { params: { after }, responseType: 'blob', timeout: 20000 })
+  if (got.status === 204) return null
+  const at = String(got.headers['x-cursor'] || '').split(',').map(Number)
+  return { image: got.data, frame: Number(got.headers['x-frame']), cursor: at.length === 2 ? [at[0], at[1]] : undefined }
+}
+export async function stopLive(id: string) {
+  await api.post(`/v1/remote-assist/${id}/live/stop`)
+}
+
 export function timeLeft(until: number | null, now: number) {
   const seconds = Math.max(0, Math.floor((until || 0) - now))
   const pad = (value: number) => String(value).padStart(2, '0')
@@ -66,6 +80,14 @@ export function wanted(op: AssistOp) {
   return op.kind === 'request' ? allowed.filter(([kind]) => op.args.want?.includes(kind)).map(([, label]) => label).join('、') : ''
 }
 
+const deeds: Record<string, string> = { move: '移到', click: '点', down: '按住', up: '松开', drag: '拖动', scroll: '滚动', type: '打字', key: '按键', wait: '等', until_change: '等画面变' }
+
+/** 一串键鼠动作说成一句话：点「确定」、打字 4 个字。 */
+export function did(op: AssistOp) {
+  if (op.kind !== 'control' || !Array.isArray(op.args.steps)) return ''
+  return op.args.steps.map((step: any) => `${deeds[step.do] || step.do}${step.name ? `「${step.name}」` : step.do === 'type' ? ` ${step.length} 个字` : step.do === 'key' ? ` ${step.keys.join('+')}` : ''}`).join('、')
+}
+
 /** 导出给对方看的记录：做了什么、什么时候、命令和结果都在。 */
 export function assistReport(assist: Assist) {
   const at = (time: number | null) => (time ? new Date(time * 1000).toLocaleString('zh-CN', { hour12: false }) : '—')
@@ -76,6 +98,7 @@ export function assistReport(assist: Assist) {
     if (op.impact) lines.push(`  影响：${op.impact}`)
     const detail = op.args.command || op.args.path || wanted(op)
     if (detail) lines.push(`  内容：${detail}`)
+    if (did(op)) lines.push(`  动作：${did(op)}`)
     if (op.text && op.kind !== 'request') lines.push(...op.text.split('\n').map((line) => `    ${line}`))
     lines.push('')
   }

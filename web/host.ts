@@ -2,7 +2,7 @@
 type FoxranHost = {
   registerPlugin(plugin: unknown): void
   api: {
-    get<T = any>(url: string, config?: unknown): Promise<{ data: T }>
+    get<T = any>(url: string, config?: unknown): Promise<{ data: T; status: number; headers: Record<string, string> }>
     post<T = any>(url: string, body?: unknown): Promise<{ data: T }>
     patch<T = any>(url: string, body?: unknown): Promise<{ data: T }>
     delete<T = any>(url: string): Promise<{ data: T }>

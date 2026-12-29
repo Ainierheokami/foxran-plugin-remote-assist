@@ -66,6 +66,7 @@
           <dl v-if="Object.keys(detail.info).length" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
             <template v-for="(value, key) in detail.info" :key="key"><dt class="text-muted-foreground">{{ labels[key] || key }}</dt><dd class="break-all">{{ value }}</dd></template>
           </dl>
+          <LiveView v-if="detail.live" :key="detail.live.id" :assist="detail.id" :live="detail.live" @changed="refresh" />
           <div v-if="detail.state === 'connected'">
             <h3 class="mb-2 text-sm font-medium">对方现在给的权限</h3>
             <dl v-if="detail.allow" class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
@@ -86,6 +87,7 @@
                   <div class="mt-2 space-y-2 text-xs">
                     <p v-if="op.reason">原因：{{ op.reason }}</p>
                     <p v-if="op.impact">影响：{{ op.impact }}</p>
+                    <p v-if="did(op)">{{ did(op) }}</p>
                     <pre v-if="op.args.command || op.args.path || wanted(op)" class="whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono">{{ op.args.command || op.args.path || `要：${wanted(op)}` }}</pre>
                     <pre v-if="op.text && op.kind !== 'request'" class="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono">{{ op.text }}</pre>
                     <button v-if="op.image" type="button" class="underline" @click="show(op.id)">看截图</button>
@@ -115,8 +117,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Download, Monitor, Plus, X } from 'lucide-vue-next'
 import AssistCreate from './AssistCreate.vue'
 import DevicePanel from './DevicePanel.vue'
+import LiveView from './LiveView.vue'
 import { failureReason, useRouter } from '../host'
-import { allowed, assistImage, assistReport, deleteAssist, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
+import { allowed, assistImage, assistReport, deleteAssist, did, endAssist, getAssist, levels, listAssists, opStatus, releaseGuard, timeLeft, wanted, type Assist, type AssistDevice, type AssistGuard, type AssistOp } from '../assist'
 
 const router = useRouter()
 const action = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted'
@@ -153,7 +156,7 @@ const ago = (time: number) => {
 const clock = (time: number) => new Date(time * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const tone = (op: AssistOp) => op.state === 'done' ? 'text-green-600' : ['failed', 'refused'].includes(op.state) ? 'text-destructive' : ['queued', 'sent'].includes(op.state) ? 'text-amber-600' : 'text-muted-foreground'
 function describe(item: Assist) {
-  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
+  const state = item.state === 'ended' ? `已结束 · ${item.end_reason}` : item.state === 'waiting' ? '等待对方连接' : item.live ? '已连接 · 正在操控' : item.online ? '已连接' : '暂时没连着，可能睡眠或断网了'
   return [state, item.info.os].filter(Boolean).join(' · ')
 }
 
