@@ -17,7 +17,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 import websockets
-from conftest import ALL_ASK, NAME, connect
+from conftest import ALL_ASK, NAME, connect, greet
 from PIL import Image, ImageDraw
 
 pytestmark = pytest.mark.asyncio
@@ -31,8 +31,8 @@ WINDOW = {"id": "0x50a2", "title": "打印机", "app": "settings", "rect": [400,
 class FakeClient:
     """按协议第二节做的客户端。poll 直接问 broker，别的都走真的 WebSocket。"""
 
-    def __init__(self, assist, token, broker):
-        self.assist, self.token, self.broker = assist, token, broker
+    def __init__(self, assist, side, broker):
+        self.assist, self.side, self.broker = assist, side, broker
         self.answer = "ready"  # 或 refused、silent
         self.box, self.speed = [900.0, 500.0], 0.0  # 方块左上角，每秒走多少像素
         self.window = list(WINDOW["rect"])
@@ -58,14 +58,17 @@ class FakeClient:
                         await self.talk(live["id"])
 
     async def say(self, **message):
-        await self.ws.send(json.dumps(message, ensure_ascii=False))
+        await self.send(json.dumps(message, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+    async def send(self, data, kind=0):
+        await self.ws.send(self.line.close(data, kind))
 
     async def talk(self, live_id):
-        await self.say(t="hello", token=self.token, id=live_id)
+        self.line = await greet(self.ws, self.side, live_id)
         self.acts, jobs = asyncio.Queue(), []
         try:
             async for text in self.ws:
-                message = json.loads(text)
+                message = self.line.open(text)
                 kind = message["t"]
                 if kind == "ack":
                     self.waiting = [n for n in self.waiting if n > message["n"]]
@@ -142,7 +145,7 @@ class FakeClient:
         self.waiting.append(self.n)
         self.places[self.n] = (size, rect)
         head = json.dumps({"n": self.n, "at": round(time.time() * 1000), "w": size[0], "h": size[1], "rect": rect, "cursor": None, "same": not jpeg, "lost": False, **more}).encode()
-        await self.ws.send(len(head).to_bytes(4, "big") + head + jpeg)
+        await self.send(len(head).to_bytes(4, "big") + head + jpeg, 1)
 
     async def work(self):
         while True:
@@ -189,7 +192,7 @@ async def stage(web, plugin, monkeypatch):
     made, auth = await connect(web, dict.fromkeys(ALL_ASK, "always"))
     broker.touch(made["id"])
     broker.set_allow(made["id"], dict.fromkeys(ALL_ASK, "always"))
-    client = FakeClient(made["id"], auth["Authorization"].split()[1], broker)
+    client = FakeClient(made["id"], auth, broker)
 
     async def begin(**kwargs):
         return await live.start(store.get(made["id"]), **{"title": "试一下", **kwargs})
@@ -378,7 +381,7 @@ async def test_bad_hello(stage, monkeypatch):
     starting = asyncio.create_task(stage.begin())
     await until(lambda: stage.live.live_for(stage.assist["id"]))
     live_id = stage.live.live_for(stage.assist["id"])["id"]
-    for first in ({"t": "hello", "token": "不对", "id": live_id}, {"t": "hello", "token": stage.client.token, "id": "别的"}, {"t": "ready"}, "乱写", None):
+    for first in ({"t": "hello", "sid": "不对", "id": live_id, "a": "a" * 32}, {"t": "hello", "sid": stage.client.side.sid, "id": "别的", "a": "a" * 32}, {"t": "hello", "sid": stage.client.side.sid, "id": live_id, "a": "a" * 32}, {"t": "ready"}, "乱写", None):
         async with websockets.connect(URL) as ws:
             if first is not None:
                 await ws.send(first if isinstance(first, str) else json.dumps(first, ensure_ascii=False))

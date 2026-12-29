@@ -16,13 +16,16 @@ from typing import Any, Dict, List, Optional, Set
 
 from app.runtime import paths
 
+from . import seal
+
 CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 0 O 1 I L
-CODE_LENGTH = 8
+CODE_LENGTH = 12
 CODE_SECONDS = 10 * 60
+ENDED_SECONDS = 10 * 60  # 结束后钥匙再留一会儿，好让对方收到加密的“已经结束”
 KEEP_SECONDS = 30 * 86400
 OPEN = ("queued", "sent")
 _lock = threading.Lock()
-# 每个库里还有效的配对码和令牌的哈希。不在里面的不用开库：乱试的请求再多也只是查一次内存
+# 每个库里还有效的配对编号和连接编号的哈希。不在里面的不用开库：乱试的请求再多也只是查一次内存
 _alive: Dict[Path, Set[str]] = {}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS assists (
@@ -39,9 +42,11 @@ CREATE INDEX IF NOT EXISTS assists_session ON assists(session_id);
 """
 # 后来加的列：哪台电脑；谁在哪发起的（JSON，叫醒时用）；上次为断开叫醒她的时间；到时间了、还没告诉她
 _ADDED = {"device_id": "TEXT NOT NULL DEFAULT ''", "starter": "TEXT NOT NULL DEFAULT ''", "dropped_at": "REAL NOT NULL DEFAULT 0",
-          "timed_out": "INTEGER NOT NULL DEFAULT 0"}
+          "timed_out": "INTEGER NOT NULL DEFAULT 0",
+          # 配对码算出来的钥匙，连上就删；这次连接的钥匙；对方请求编到第几个了
+          "code_key": "TEXT NOT NULL DEFAULT ''", "link": "TEXT NOT NULL DEFAULT ''", "link_n": "INTEGER NOT NULL DEFAULT 0"}
 # 不往外给的列：两个哈希，第 1 版留在库里的权限（现在只由对方的程序决定），和叫醒她用的几项
-_HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out")
+_HIDDEN = ("code_hash", "token_hash", "scope", "auto", "starter", "dropped_at", "timed_out", "code_key", "link", "link_n")
 
 
 def folder(assist_id: str) -> Path:
@@ -76,7 +81,7 @@ def _hash(value: str) -> str:
 
 
 def could_be(secret: str) -> bool:
-    """这个配对码或令牌有没有可能是对的。不碰数据库，还没读过库时一律说可能。"""
+    """这个编号有没有可能是对的。不碰数据库，还没读过库时一律说可能。"""
     alive = _alive.get(_file())
     return alive is None or _hash(secret) in alive
 
@@ -84,12 +89,8 @@ def could_be(secret: str) -> bool:
 def _remember(db: sqlite3.Connection, *hashes: str) -> None:
     """拿着 _lock 时调。"""
     if _file() not in _alive:
-        _alive[_file()] = {value for row in db.execute("SELECT code_hash, token_hash FROM assists WHERE state!='ended'") for value in row if value}
+        _alive[_file()] = {value for row in db.execute("SELECT code_hash, token_hash FROM assists") for value in row if value}
     _alive[_file()].update(hashes)
-
-
-def clean_code(code: str) -> str:
-    return "".join(char for char in code.upper() if char in CODE_LETTERS)
 
 
 def _assist(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
@@ -113,22 +114,27 @@ def _expire(db: sqlite3.Connection) -> None:
         _end(db, assist_id, reason)
 
 
+    db.execute("UPDATE assists SET token_hash=NULL, link='' WHERE token_hash IS NOT NULL AND state='ended' AND ended_at<=?", (now - ENDED_SECONDS,))
+
+
 def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
     now = time.time()
-    db.execute("UPDATE assists SET state='ended', ended_at=?, end_reason=?, code_hash=NULL, token_hash=NULL WHERE id=? AND state!='ended'", (now, reason, assist_id))
+    db.execute("UPDATE assists SET state='ended', ended_at=?, end_reason=?, code_hash=NULL, code_key='' WHERE id=? AND state!='ended'", (now, reason, assist_id))
     db.execute("UPDATE ops SET state='cancelled', done_at=?, text='协助已经结束' WHERE assist_id=? AND state IN ('queued','sent')", (now, assist_id))
 
 
 def create(name: str, operator: str, minutes: int, session_id: str, device_id: str = "",
            starter: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], str]:
-    """返回这次协助和配对码；配对码只在这里出现一次，库里只有哈希。"""
+    """返回这次协助和配对码；配对码只在这里出现一次，库里只有从它算出来的钥匙。"""
     code, now, assist_id = "".join(secrets.choice(CODE_LETTERS) for _ in range(CODE_LENGTH)), time.time(), uuid.uuid4().hex[:12]
+    key = seal.stretch(code)
+    tag = _hash(seal.tag(key))
     with _lock, closing(_connect()) as db, db:
         _expire(db)
-        db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?)",
-                   (assist_id, name, operator, minutes, session_id, now, _hash(code), now + CODE_SECONDS, device_id,
-                    json.dumps(starter, ensure_ascii=False) if starter else ""))
-        _remember(db, _hash(code))
+        db.execute("INSERT INTO assists(id,name,operator,scope,minutes,session_id,state,created_at,code_hash,code_expires,device_id,starter,code_key) VALUES (?,?,?,'',?,?,'waiting',?,?,?,?,?,?)",
+                   (assist_id, name, operator, minutes, session_id, now, tag, now + CODE_SECONDS, device_id,
+                    json.dumps(starter, ensure_ascii=False) if starter else "", key.hex()))
+        _remember(db, tag)
     found = get(assist_id)
     assert found is not None
     return found, code
@@ -149,12 +155,29 @@ def for_session(session_id: str) -> Optional[Dict[str, Any]]:
     return _one("session_id=? ORDER BY created_at DESC LIMIT 1", session_id) if session_id else None
 
 
-def by_code(code: str) -> Optional[Dict[str, Any]]:
-    return _one("state='waiting' AND code_hash=?", _hash(clean_code(code)))
+def _keyed(column: str, where: str, *values: Any) -> Optional[tuple[Dict[str, Any], bytes, int]]:
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        _remember(db)
+        row = db.execute(f"SELECT * FROM assists WHERE {where} AND {column}!=''", values).fetchone()
+    found = _assist(row)
+    return (found, bytes.fromhex(row[column]), row["link_n"]) if found else None
 
 
-def by_token(token: str) -> Optional[Dict[str, Any]]:
-    return _one("state='connected' AND token_hash=?", _hash(token)) if token else None
+def by_tag(tag: str) -> Optional[tuple[Dict[str, Any], bytes, int]]:
+    """按配对码算出来的编号找等着连接的，带上配对码的钥匙。"""
+    return _keyed("code_key", "state='waiting' AND code_hash=?", _hash(tag))
+
+
+def by_sid(sid: str) -> Optional[tuple[Dict[str, Any], bytes, int]]:
+    """按连接编号找，带上这次连接的钥匙和收过的最大请求编号。刚结束的也给。编号只用来找，不是凭据。"""
+    return _keyed("link", "token_hash=?", _hash(sid)) if sid else None
+
+
+def heard(assist_id: str, number: int) -> None:
+    """记下请求编到第几个了，重启后不认更早的。"""
+    with _lock, closing(_connect()) as db, db:
+        db.execute("UPDATE assists SET link_n=? WHERE id=? AND link_n<?", (number, assist_id, number))
 
 
 def open_count() -> int:
@@ -201,14 +224,14 @@ def claim_drop(assist_id: str, seen: float, quiet: float) -> bool:
                                (now, assist_id, seen, now - quiet)).rowcount)
 
 
-def join(code: str, info: Dict[str, Any], device_key: str = "") -> Optional[tuple[Dict[str, Any], str]]:
-    """客户点了同意。配对码用一次就作废，换成只属于这次协助的令牌。"""
+def join(tag: str, link: bytes, info: Dict[str, Any], device_key: str = "") -> Optional[tuple[Dict[str, Any], str]]:
+    """客户点了同意。配对码用一次就作废，换成只属于这次连接的钥匙和编号。"""
     token, now = secrets.token_urlsafe(32), time.time()
     with _lock, closing(_connect()) as db, db:
         _expire(db)
-        row = db.execute("UPDATE assists SET state='connected', code_hash=NULL, token_hash=?, info=?, connected_at=?, ends_at=?+minutes*60 "
+        row = db.execute("UPDATE assists SET state='connected', code_hash=NULL, code_key='', token_hash=?, link=?, link_n=0, info=?, connected_at=?, ends_at=?+minutes*60 "
                          "WHERE state='waiting' AND code_hash=? RETURNING *",
-                         (_hash(token), json.dumps(info, ensure_ascii=False), now, now, _hash(clean_code(code)))).fetchone()
+                         (_hash(token), link.hex(), json.dumps(info, ensure_ascii=False), now, now, _hash(tag))).fetchone()
         if row is not None:
             row = _recognise(db, row, info, device_key, now)
             _remember(db, _hash(token))

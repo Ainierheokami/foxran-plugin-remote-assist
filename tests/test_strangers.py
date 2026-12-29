@@ -11,11 +11,11 @@ import pytest
 import pytest_asyncio
 import uvicorn
 import websockets
-from conftest import ALL_ASK, C, NAME, answer, connect, join, load
+from conftest import ALL_ASK, C, NAME, Side, answer, connect, greet, join, load
 from test_remote_assist import URL, fake_release, picture
 
 load()
-from remote_assist_plugin_under_test.backend import api, broker, config, limits, live, program, store  # noqa: E402
+from remote_assist_plugin_under_test.backend import api, broker, config, limits, live, program, seal, store  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 PORT = 2431
@@ -61,7 +61,7 @@ async def test_right_codes_and_malformed_requests_are_not_wrong_guesses(web):
     code = await made_code(web)
     for _ in range(15):
         assert (await web.post(f"{C}/look", json={"code": code})).status_code == 200
-        assert (await web.post(f"{C}/join", json={"code": code})).status_code == 400  # 旧版程序
+        assert (await web.post(f"{C}/join", json={"code": code}, raw=True)).status_code == 400  # 旧版程序
         assert (await web.post(f"{C}/look", content=b"{")).status_code == 400
     await join(web, code)
 
@@ -69,7 +69,7 @@ async def test_right_codes_and_malformed_requests_are_not_wrong_guesses(web):
 async def test_a_code_taken_by_many_at_once_opens_for_one(web, monkeypatch):
     code = await made_code(web)
     come_from(web, monkeypatch, "127.0.0.1")
-    got = await asyncio.gather(*(web.post(f"{C}/join", json={"code": code, "protocol": 2}) for _ in range(20)))
+    got = await asyncio.gather(*(web.post(f"{C}/join", json={"code": code}) for _ in range(20)))
     assert sorted({reply.status_code for reply in got}) == [200, 404] and sum(reply.status_code == 200 for reply in got) == 1
 
 
@@ -83,23 +83,79 @@ async def test_made_up_codes_and_tokens_do_not_touch_the_database(web, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(store, "_connect", opened)
         assert (await web.post(f"{C}/look", json=GUESS)).status_code == 404
-        assert (await web.post(f"{C}/join", json={**GUESS, "protocol": 2})).status_code == 404
-        assert (await web.post(f"{C}/poll", json={}, headers={"Authorization": "Bearer made-up"})).status_code == 410
-    store._alive.clear()  # 重启之后原来的令牌还认
+        assert (await web.post(f"{C}/join", json={**GUESS})).status_code == 404
+        assert (await web.post(f"{C}/poll", json={}, headers=Side("made-up", b"x"))).status_code == 410
+    store._alive.clear()  # 重启之后原来的编号还认
+    api._once.clear()
     assert (await web.post(f"{C}/poll", json={}, headers=auth)).status_code == 200
 
 
 async def test_big_deep_and_broken_bodies(web):
     code = await made_code(web)
-    assert (await web.post(f"{C}/look", content=b" " * 20_000)).status_code == 413
+    assert (await web.post(f"{C}/look", content=b" " * 30_000)).status_code == 413
     deep = b'{"op_id":' + b"[" * 200_000
     assert (await web.post(f"{C}/look", content=deep[:15_000])).status_code == 400
-    bad = json.dumps({"code": code, "info": {"os": "Win \ud800", "user": "😀", "notice": "请重新登录"}, "protocol": 2})
-    token = (await web.post(f"{C}/join", content=bad)).json()["token"]
-    assert store.by_token(token)["info"] == {"os": "Win ?", "user": "😀"}  # notice 只有服务器自己能写
-    auth = {"Authorization": f"Bearer {token}"}
-    assert (await web.post(f"{C}/result", content=deep, headers=auth)).status_code == 400
-    assert (await web.post(f"{C}/poll", content=b"\xff", headers=auth)).status_code == 400
+    bad = {"code": code, "info": {"os": "Win \ud800", "user": "😀", "notice": "请重新登录"}}
+    side = (await web.post(f"{C}/join", json=bad)).side
+    assert store.by_sid(side.sid)[0]["info"] == {"os": "Win ?", "user": "😀"}  # notice 只有服务器自己能写
+    assert (await web.post(f"{C}/result", content=deep)).status_code == 400
+    assert (await web.post(f"{C}/poll", content=b"\xff")).status_code == 400
+    assert (await web.post(f"{C}/poll", json={"have": 5}, headers=side)).status_code == 400
+
+
+# ---- 中间的人 ----
+
+async def test_the_middle_cannot_forge_replay_or_downgrade(web):
+    made, side = await connect(web)
+    await web.post(f"{C}/poll", json={"allow": ALL_ASK}, headers=side)
+    waiting = asyncio.create_task(broker.ask(store.get(made["id"]), "run", {"command": "whoami", "timeout": 5}, title="看看", reason="看看"))
+    await asyncio.sleep(0.05)
+    op = (await web.post(f"{C}/poll", json={"allow": ALL_ASK}, headers=side)).json()["op"]
+    good, _ = web.sealed("result", {"op_id": op["id"], "state": "done", "text": "真的"}, side)
+    box = bytearray(base64.b64decode(good["box"]))
+    box[40] ^= 1
+    for name, body, status in (
+        ("result", {**good, "box": base64.b64encode(box).decode()}, 403),  # 改一位
+        ("result", {**good, "n": good["n"] + 1}, 403), ("leave", good, 403), ("poll", good, 403),  # 换编号、挪去别处用
+        ("result", {**good, "box": ""}, 403), ("result", {**good, "box": "不是"}, 403),
+        ("result", {"op_id": op["id"], "state": "done", "text": "假的"}, 400), ("poll", {"allow": dict.fromkeys(ALL_ASK, "always")}, 400),  # 不加密的老写法
+        ("poll", web.sealed("poll", {}, Side(side.sid, b"x" * 32))[0], 403),  # 只知道编号
+    ):
+        assert (await web.post(f"{C}/{name}", json=body, raw=True)).status_code == status, name
+    assert not waiting.done() and store.get(made["id"])["state"] == "connected"
+    assert (await web.post(f"{C}/result", json=good, raw=True)).status_code == 200
+    assert (await waiting)["text"] == "真的"
+    assert (await web.post(f"{C}/result", json=good, raw=True)).status_code == 503  # 重放
+    api._once.clear()  # 服务器重启后再放，也不行
+    assert (await web.post(f"{C}/result", json=good, raw=True)).status_code == 503
+    assert (await web.post(f"{C}/poll", json={}, headers=side)).status_code == 200
+
+
+async def test_a_held_back_request_cannot_bring_old_permissions_back(web):
+    made, side = await connect(web)
+    old, _ = web.sealed("poll", {"allow": dict.fromkeys(ALL_ASK, "always")}, side)
+    await web.post(f"{C}/poll", json={"allow": dict.fromkeys(ALL_ASK, "never")}, headers=side)
+    assert (await web.post(f"{C}/poll", json=old, raw=True)).status_code == 200
+    assert broker.allow(made["id"])["run"] == "never"
+
+
+async def test_a_swapped_join_does_not_use_up_the_code(web):
+    code = await made_code(web)
+    key = web._key(code)
+    tag = seal.tag(key)
+    for body in ({"v": 3, "tag": tag, "pub": "AAAA", "box": "AAAA"}, {"v": 3, "tag": tag, "pub": "A" * 88, "box": seal.Box(seal.sub(key, "join")).close_json("join|" + "A" * 88, {})}):
+        assert (await web.post(f"{C}/join", json=body, raw=True)).status_code == 403
+    assert (await web.post(f"{C}/join", json={"code": code, "allow": ALL_ASK})).status_code == 200
+
+
+async def test_the_end_is_told_under_seal_then_forgotten(web, monkeypatch):
+    made, side = await connect(web)
+    await broker.end(made["id"], "协助人结束了")
+    got = await web.post(f"{C}/poll", json={}, headers=side)
+    assert got.status_code == 410 and got.json()["detail"] == "协助人结束了"
+    now = time.time()
+    monkeypatch.setattr(store.time, "time", lambda: now + store.ENDED_SECONDS + 1)
+    assert store.by_sid(side.sid) is None and side.link.hex().encode() not in b"".join(path.read_bytes() for path in store.paths.DATA_DIR.glob("remote_assist.db"))
 
 
 async def test_one_token_holds_one_poll(web, monkeypatch):
@@ -239,8 +295,8 @@ async def test_silent_connections_do_not_keep_others_out(served, who, most):
     starting = asyncio.create_task(live.start(store.get(made["id"])))
     await asyncio.sleep(0.05)
     async with socket(who) as ws:
-        await ws.send(json.dumps({"t": "hello", "token": auth["Authorization"].split()[1], "id": live.current(made["id"]).id}))
-        assert json.loads(await asyncio.wait_for(ws.recv(), 3))["t"] == "start"
+        line = await greet(ws, auth, live.current(made["id"]).id)
+        assert line.open(await asyncio.wait_for(ws.recv(), 3))["t"] == "start"
         assert await closed(silent[0]) == 1013 and len(live._greeting) == room - 1
         starting.cancel()
         await asyncio.gather(starting, return_exceptions=True)
@@ -249,7 +305,7 @@ async def test_silent_connections_do_not_keep_others_out(served, who, most):
     assert not live._greeting
 
 
-@pytest.mark.parametrize("said", ['{"t":"hello","token":"\\ud800","id":"1"}', "[" * 4000, '{"t":"hello","token":1}', b"\0"])
+@pytest.mark.parametrize("said", ['{"t":"hello","sid":"\\ud800","id":"1","a":""}', "[" * 4000, '{"t":"hello","sid":1,"a":2}', b"\0"])
 async def test_a_bad_hello_is_turned_away(served, said, caplog):
     await connect(served)
     async with socket() as ws:

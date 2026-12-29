@@ -21,7 +21,7 @@
       </form>
 
       <div v-else class="space-y-4">
-        <div class="rounded-md border bg-muted/50 py-5 text-center font-mono text-3xl font-semibold tracking-widest">{{ made.code }}</div>
+        <div class="rounded-md border bg-muted/50 py-5 text-center font-mono text-2xl font-semibold tracking-wider">{{ made.code }}</div>
         <p class="text-center text-sm text-muted-foreground" aria-live="polite">
           <template v-if="state === 'waiting'">等待对方连接，配对码 {{ timeLeft(made.code_expires, now) }} 后失效</template>
           <span v-else-if="state === 'connected'" class="font-medium text-green-600">对方已连接</span>
@@ -30,7 +30,7 @@
         <p class="whitespace-pre-line break-words rounded-md border p-3 text-sm">{{ made.invite }}</p>
         <button v-if="state !== 'connected'" type="button" class="h-10 w-full rounded-md bg-primary text-sm font-medium text-primary-foreground hover:bg-primary/90" @click="copy">{{ copied ? '已复制' : '复制整段说明' }}</button>
         <button v-else type="button" class="h-10 w-full rounded-md bg-primary text-sm font-medium text-primary-foreground hover:bg-primary/90" @click="emit('chat', made.session_id)">打开对话</button>
-        <p class="text-xs text-muted-foreground">配对码只在这里显示一次，只能用一次。程序没有签名，对方的 Windows 可能弹蓝色提示，点「更多信息」再点「仍要运行」。</p>
+        <p class="text-xs text-muted-foreground">配对码只在这里显示一次，只能用一次，只私下发给电脑主人。程序没有签名，对方的 Windows 可能弹蓝色提示，点「更多信息」再点「仍要运行」。</p>
       </div>
     </div>
   </div>

@@ -53,14 +53,15 @@ async def test_a_code_opens_once_and_shows_who_is_asking_first(web):
     assert web.made[0].privacy.enabled  # 网页上新建的会话是隐私的
     assert f"https://help.example.com{api.DOWNLOAD}/windows" in made["invite"] and made["code"] in made["invite"]
     typed = made["code"].lower().replace("-", " ")
-    assert (await web.post(f"{C}/look", json={"code": typed})).json() == {"operator": "小林", "minutes": 120, "protocol": 2}
-    body = {"code": typed, "allow": ALL_ASK, "protocol": 2}
-    first = await web.post(f"{C}/join", json=body)
-    assert set(first.json()) == {"token", "seconds_left", "consent_seconds"}
+    assert (await web.post(f"{C}/look", json={"code": typed})).json() == {"operator": "小林", "minutes": 120}
+    body = {"code": typed, "allow": ALL_ASK}
+    first = await web.post(f"{C}/join", json=dict(body))
+    assert set(first.json()) == {"sid", "seconds_left", "consent_seconds"}
     assert (await web.post(f"{C}/join", json=body)).status_code == 404
     raw = b"".join(path.read_bytes() for path in paths.DATA_DIR.glob("remote_assist.db*"))
-    assert first.json()["token"].encode() not in raw and made["code"].replace("-", "").encode() not in raw
-    assert "token" not in str((await web.get(URL)).json())
+    assert first.json()["sid"].encode() not in raw and made["code"].replace("-", "").encode() not in raw
+    shown = str((await web.get(URL)).json())
+    assert first.side.link.hex() not in shown and "link" not in shown and "code_key" not in shown
 
 
 @pytest.mark.asyncio
@@ -68,7 +69,7 @@ async def test_the_program_is_told_why(web):
     wrong = await web.post(f"{C}/look", json={"code": "AAAAAAAA"})
     assert wrong.status_code == 404 and "配对码不对" in wrong.json()["detail"]
     made = (await web.post(URL, json={"name": "甲", "operator": "乙"})).json()
-    old = await web.post(f"{C}/join", json={"code": made["code"], "info": {}})  # 第 1 版的程序
+    old = await web.post(f"{C}/join", json={"code": made["code"], "info": {}, "protocol": 2}, raw=True)  # 第 2 版的程序
     assert old.status_code == 400 and "重新下载" in old.json()["detail"]
     auth = await join(web, made["code"])  # 码没有被老程序用掉
     await web.post(f"{URL}/{made['id']}/end")
@@ -81,11 +82,11 @@ async def test_codes_expire_and_cannot_be_guessed(web, monkeypatch):
     made = (await web.post(URL, json={"name": "甲", "operator": "乙"})).json()
     for _ in range(config.RemoteAssistConfig().tries_per_source):
         assert (await web.post(f"{C}/look", json={"code": "AAAA-AAAA"})).status_code == 404
-    assert (await web.post(f"{C}/join", json={"code": made["code"], "protocol": 2})).status_code == 429
+    assert (await web.post(f"{C}/join", json={"code": made["code"]})).status_code == 429
     api._wrong.clear()
     later = time.time() + store.CODE_SECONDS + 1
     monkeypatch.setattr(store.time, "time", lambda: later)
-    assert (await web.post(f"{C}/join", json={"code": made["code"], "protocol": 2})).status_code == 404
+    assert (await web.post(f"{C}/join", json={"code": made["code"]})).status_code == 404
     assert store.get(made["id"])["state"] == "ended"
 
 
@@ -498,7 +499,7 @@ def chats(web, monkeypatch):
 
 
 def code_in(text):
-    return text.split("配对码：")[1][:9]
+    return text.split("配对码：")[1][:14]
 
 
 @pytest.mark.asyncio
@@ -553,7 +554,7 @@ async def test_starting_in_private_or_on_the_web(web, chats, monkeypatch):
     done = await do(action="start", computer="甲", minutes=30, operator="客服", session_ctx=chats.private)
     first = code_in(chats.private.core.sender[1])
     assert done.success and first not in done.data and chats.asked == []
-    assert (await web.post(f"{C}/look", json={"code": first})).json() == {"operator": "客服", "minutes": 30, "protocol": 2}
+    assert (await web.post(f"{C}/look", json={"code": first})).json() == {"operator": "客服", "minutes": 30}
     assert (await do(action="start", computer="甲", session_ctx=chats.private)).success  # 重新发起，前一个码作废
     assert (await web.post(f"{C}/look", json={"code": first})).status_code == 404
     on_web = await do(action="start", computer="乙", operator="客服", session_ctx=context("网页会话"))

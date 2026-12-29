@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import secrets
 import time
 import uuid
 from collections import deque
@@ -22,7 +23,7 @@ from fastapi import APIRouter, WebSocket
 
 from app.logger import setup_logger
 
-from . import broker, limits, store
+from . import broker, limits, seal, store
 
 logger = setup_logger(__name__)
 router = APIRouter(tags=["远程协助"])
@@ -234,23 +235,24 @@ def scale_steps(steps: Sequence[Dict[str, Any]], kx: float, ky: float) -> List[D
 class _Link:
     """一条连接。要发的都排进队列由一个任务发，谁也不用等对方收。"""
 
-    def __init__(self, ws: WebSocket) -> None:
+    def __init__(self, ws: WebSocket, channel: seal.Channel) -> None:
         self.ws = ws
-        self.out: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
+        self.channel = channel
+        self.out: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
         self.stuck = asyncio.Event()
 
     def send(self, **message: Any) -> None:
         if self.out.qsize() >= MAX_OUT:
             self.stuck.set()
             return
-        self.out.put_nowait(json.dumps(message, ensure_ascii=False))
+        self.out.put_nowait(seal.even(message))
 
     def finish(self) -> None:
         self.out.put_nowait(None)
 
     async def write(self) -> None:
         while (text := await self.out.get()) is not None:
-            await asyncio.wait_for(self.ws.send_text(text), QUIET_SECONDS)
+            await asyncio.wait_for(self.ws.send_bytes(self.channel.close(b"\0" + text)), QUIET_SECONDS)
 
 
 class Live:
@@ -621,6 +623,10 @@ def _parts(message: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "title": _line(message.get("title"), 80), "parts": kept, "more": message.get("more") is True}
 
 
+class _Tampered(_BadClient):
+    """不是对方发错了，是路上被动过。"""
+
+
 def _json(text: Union[str, bytes], limit: int) -> Dict[str, Any]:
     if len(text) > limit:
         raise _BadClient("消息太大")
@@ -730,11 +736,11 @@ async def live_socket(ws: WebSocket) -> None:
         _greeting.pop(greet, None)
         greet.cancel()
     # 被请走的回 1013，客户端会再连；1008 是不认，它就不再连了
-    live = None if greet.cancelled() or greet.exception() else greet.result()
-    if live is None or _lives.get(live.assist_id) is not live:  # 核对完到这里之间可能刚好结束了
+    live, channel = (None, None) if greet.cancelled() or greet.exception() or greet.result() is None else greet.result()
+    if live is None or channel is None or _lives.get(live.assist_id) is not live:  # 核对完到这里之间可能刚好结束了
         await _close(ws, 1013 if greet.cancelled() else 1008)
         return
-    link = _Link(ws)
+    link = _Link(ws, channel)
     live._attach(link)
     tasks = [asyncio.create_task(job) for job in (_read(ws, live, link), link.write(), link.stuck.wait())]
     code = 1000
@@ -742,7 +748,7 @@ async def live_socket(ws: WebSocket) -> None:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         if tasks[0].done() and isinstance(tasks[0].exception(), _BadClient):
             logger.warning("[远程协助] %s 发来的内容不对，断开：%s", live.assist_id, tasks[0].exception())
-            code = 1008
+            code = 1013 if isinstance(tasks[0].exception(), _Tampered) else 1008  # 路上被动过的，让它换一条连接再来
         elif live.state == "ended":
             # 是它自己说停的：读的那边先结束，把要发的 stop 发完
             await asyncio.wait(tasks[1:2], timeout=1.0)
@@ -760,20 +766,29 @@ async def _close(ws: WebSocket, code: int) -> None:
         await asyncio.wait_for(ws.close(code), 5.0)
 
 
-async def _greet(ws: WebSocket) -> Optional[Live]:
-    """核对令牌和这一场的编号。"""
+async def _greet(ws: WebSocket) -> Optional[tuple[Live, seal.Channel]]:
+    """认人：找到是哪一场，再让对方用钥匙封一句话。解开了才算，光知道编号的顶不掉正在用的连接。"""
     await ws.accept()
     try:
-        message = await asyncio.wait_for(ws.receive(), HELLO_SECONDS)
-        hello = _json(message.get("text") or "", MAX_HEADER)
-    except (asyncio.TimeoutError, _BadClient):
+        return await asyncio.wait_for(_prove(ws), HELLO_SECONDS)
+    except (asyncio.TimeoutError, _BadClient, seal.Forged):
         return None
-    token = hello.get("token")
-    if hello.get("t") != "hello" or not isinstance(token, str) or not store.could_be(token):
+
+
+async def _prove(ws: WebSocket) -> Optional[tuple[Live, seal.Channel]]:
+    hello = _json((await ws.receive()).get("text") or "", MAX_HEADER)
+    sid, salt = hello.get("sid"), hello.get("a")
+    if hello.get("t") != "hello" or not isinstance(sid, str) or not isinstance(salt, str) or len(salt) != 32 or not store.could_be(sid):
         return None
-    assist = await asyncio.to_thread(store.by_token, token)
-    live = _lives.get(assist["id"]) if assist else None
-    return live if live is not None and live.id == hello.get("id") else None
+    found = await asyncio.to_thread(store.by_sid, sid)
+    live = _lives.get(found[0]["id"]) if found and found[0]["state"] == "connected" else None
+    if found is None or live is None or live.id != hello.get("id"):
+        return None
+    ours = secrets.token_hex(16)
+    channel = seal.Channel(found[1], sid, live.id, salt, ours)
+    await ws.send_text(json.dumps({"t": "hi", "b": ours}))
+    here = channel.open((await ws.receive()).get("bytes"))
+    return (live, channel) if here[:1] == b"\0" and _json(here[1:], MAX_HEADER).get("t") == "here" else None
 
 
 async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
@@ -792,12 +807,21 @@ async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
         if count > MAX_MESSAGES * 2:
             raise _BadClient("消息太密")
         if (data := message.get("bytes")) is not None:
-            live._on_frame(link, data)
             size += len(data)
+            if len(data) > MAX_FRAME + 1000:
+                raise _BadClient("一帧太大")
+            try:
+                plain = link.channel.open(data)
+            except seal.Forged as exc:
+                raise _Tampered("有一条解不开，路上可能被动过") from exc
+            if plain[:1] == b"\1":
+                live._on_frame(link, plain[1:])
+            else:
+                live._on_text(plain[1:].decode("utf-8", "replace"))
             if size > MAX_BYTES * 2:
                 await asyncio.sleep(max(0.0, since + 2 - time.monotonic()))
         else:
-            live._on_text(message.get("text") or "")
+            raise _Tampered("来了一条没加密的")
 
 
 # ---- 驾驶员 ----

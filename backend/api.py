@@ -1,4 +1,4 @@
-"""远程协助的接口。网页管理要登录；``/remote-assist/client/*`` 给客户电脑上的程序用，只认配对码和换来的令牌。"""
+"""远程协助的接口。网页管理要登录；``/remote-assist/client/*`` 给客户电脑上的程序用，里面再加一层密：钥匙从配对码来，见 seal.py。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from app.api.endpoints.auth import get_current_user_id, require_auth
 from app.api.endpoints.sessions import CreateSessionRequest, PrivacyRequest, create_session
 from app.logger import setup_logger
 
-from . import broker, config, guard, limits, live, notify, program, store
+from . import broker, config, guard, limits, live, notify, program, seal, store
 
 logger = setup_logger(__name__)
 
@@ -45,11 +45,9 @@ client = APIRouter(route_class=_Says)
 CLIENT = "/remote-assist/client"
 DOWNLOAD = "/api/remote-assist/download"
 DEBUG = "/api/debug/assists"
-PROTOCOL = 2
-
 # 请求体最大多少字节、最久收多少秒。没报身份的只收得下一个配对码和电脑信息；截图大、对方上传可能慢，给到客户端自己的超时
-SMALL, BIG = (16_000, 15.0), (9_000_000, 90.0)
-# 猜配对码按来源限次，不设全局的：码有 31^8（八千五百多亿）种、十分钟作废，一秒猜一千次、连猜十分钟也只有百万分之一的机会；
+SMALL, BIG = (24_000, 15.0), (12_500_000, 90.0)
+# 猜配对码按来源限次，不设全局的：码有 31^12种、十分钟作废，一秒猜一千次、连猜十分钟也没有机会；
 # 设了全局的，一个人一秒乱试几次就能把所有客户挡在外面
 TRY_SECONDS = 600
 _wrong = limits.Tally(TRY_SECONDS)
@@ -76,7 +74,7 @@ def _found(assist_id: str) -> Dict[str, Any]:
 
 
 def show_code(code: str) -> str:
-    return f"{code[:4]}-{code[4:]}"
+    return "-".join(code[at:at + 4] for at in range(0, len(code), 4))
 
 
 def invite(site: str, code: str) -> str:
@@ -322,14 +320,28 @@ async def download_program(request: Request):
 
 
 class Look(BaseModel):
-    code: str = Field(..., max_length=20)
+    v: int = 1
+    tag: str = Field("", max_length=32)
+    n: str = Field("", max_length=32)
 
 
-class Join(Look):
+class Join(BaseModel):
+    v: int = 1
+    tag: str = Field("", max_length=32)
+    pub: str = Field("", max_length=100)
+    box: str = ""
+
+
+class Sealed(BaseModel):
+    sid: str = Field(..., max_length=100)
+    n: int = Field(..., ge=1, le=2 ** 53, strict=True)
+    box: str
+
+
+class Joining(BaseModel):
     info: Dict[str, str] = Field(default_factory=dict, max_length=12)
     device: str = Field("", max_length=100, description="客户端自己随机生成的编号，用来认出是同一台电脑；不是凭据")
     allow: Dict[str, str] = Field(default_factory=dict, max_length=12)
-    protocol: int = 1
 
 
 class Poll(BaseModel):
@@ -369,12 +381,12 @@ def _may_guess(who: str) -> None:
         raise HTTPException(status_code=429, detail="试的次数太多，过十分钟再来")
 
 
-async def _try_code(who: str, code: str, look: Any) -> Any:
-    """拿配对码去查，猜错的记一次。先记上再查、猜对了退回：查完才记的话，同时来一大批就都漏过去了。"""
+async def _try_tag(who: str, tag: str, look: Any) -> Any:
+    """拿配对码的编号去查，猜错的记一次。先记上再查、猜对了退回：查完才记的话，同时来一大批就都漏过去了。"""
     _may_guess(who)
     if who:
         _wrong.add(who)
-    found = await asyncio.to_thread(look) if store.could_be(store.clean_code(code)) else None
+    found = await asyncio.to_thread(look) if store.could_be(tag) else None
     if found is None:
         raise HTTPException(status_code=404, detail="配对码不对或已过期，请重新索取")
     if who:
@@ -382,18 +394,61 @@ async def _try_code(who: str, code: str, look: Any) -> Any:
     return found
 
 
-async def _client(request: Request) -> Dict[str, Any]:
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    token = token.strip()
-    assist = None
-    if scheme.lower() == "bearer" and store.could_be(token):
-        if _calls.count(token) >= CALLS_A_MINUTE:
-            raise HTTPException(status_code=503, detail="请求太密，过一会儿再试")  # 客户端见到 4xx 会放弃这次结果，5xx 会重试
-        assist = await asyncio.to_thread(store.by_token, token)
-    if assist is None:
+def _same_version(version: int) -> None:
+    if version != seal.VERSION:
+        raise HTTPException(status_code=400, detail="程序和服务器的版本对不上，请用说明里的链接重新下载一次")
+
+
+_once: Dict[str, seal.Once] = {}  # 每次协助收过哪些请求编号
+
+
+class _Call:
+    """对方的一个请求：解开了，知道是谁，回答时用同一个编号封好。"""
+
+    def __init__(self, name: str, body: Sealed, assist: Dict[str, Any], link: bytes) -> None:
+        self.newest = False  # 是编号最大的那个；晚到的旧请求不能盖掉新权限
+        self.assist, self._link, self._aad = assist, link, f"{name}|{body.sid}|{body.n}"
+        self.said = seal.Box(seal.sub(link, "c2s")).open_json(self._aad, body.box)
+
+    def answer(self, **value: Any) -> Dict[str, str]:
+        return {"box": seal.Box(seal.sub(self._link, "s2c")).close_json(self._aad, value)}
+
+    def read(self, model: Any) -> Any:
+        try:
+            return model.model_validate(self.said)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="请求格式不对") from exc
+
+
+async def _call(name: str, request: Request, limit: Optional[tuple[int, float]] = None) -> _Call:
+    """先按编号找到是哪次协助，再解开。收过的编号不认：录下来重放没有用。"""
+    body = await _body(request, Sealed, limit)
+    found = await asyncio.to_thread(store.by_sid, body.sid) if store.could_be(body.sid) else None
+    if found is None:
         raise HTTPException(status_code=410, detail="协助已经结束")
-    _calls.add(token)
-    return assist
+    assist, link, floor = found
+    try:
+        call = await asyncio.to_thread(_Call, name, body, assist, link)
+    except seal.Forged as exc:
+        logger.warning("[远程协助] %s 收到解不开的 %s，没有理会", assist["id"], name)
+        raise HTTPException(status_code=403, detail="验证没有通过") from exc
+    # 解开了才算数，别人乱发的不会占掉次数和编号
+    if _calls.count(body.sid) >= CALLS_A_MINUTE:
+        raise HTTPException(status_code=503, detail="请求太密，过一会儿再试")
+    _calls.add(body.sid)
+    if len(_once) > 500:
+        _once.clear()  # 编号存过盘，清掉也只是不认更早的
+    once = _once.setdefault(body.sid, seal.Once(floor))
+    if not once.take(body.n):
+        raise HTTPException(status_code=503, detail="这个请求已经收过了")
+    call.newest = once.high == body.n
+    if call.newest:
+        await asyncio.to_thread(store.heard, assist["id"], body.n)
+    return call
+
+
+def _over(assist: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    return {"over": (assist or {}).get("end_reason") or "协助已经结束"}
 
 
 @client.post(f"{CLIENT}/look")
@@ -402,8 +457,9 @@ async def client_look(request: Request):
     who = limits.source(request)
     _may_guess(who)
     body = await _body(request, Look)
-    assist = await _try_code(who, body.code, lambda: store.by_code(body.code))
-    return {"operator": assist["operator"], "minutes": assist["minutes"], "protocol": PROTOCOL}
+    _same_version(body.v)
+    assist, key, _n = await _try_tag(who, body.tag, lambda: store.by_tag(body.tag))
+    return {"box": seal.Box(seal.sub(key, "look")).close_json(f"look|{body.n}", {"operator": assist["operator"], "minutes": assist["minutes"]})}
 
 
 @client.post(f"{CLIENT}/join")
@@ -411,39 +467,59 @@ async def client_join(request: Request):
     who = limits.source(request)
     _may_guess(who)
     body = await _body(request, Join)
-    if body.protocol != PROTOCOL:
-        raise HTTPException(status_code=400, detail="程序和服务器的版本对不上，请用说明里的链接重新下载一次")
-    # notice 是服务器自己写的提醒，不收对方报来的
-    info = {key[:30]: value[:200] for key, value in body.info.items() if key != "notice"}
-    assist, token = await _try_code(who, body.code, lambda: store.join(body.code, info, body.device))
+    _same_version(body.v)
+
+    def accept() -> Any:
+        found = store.by_tag(body.tag)
+        if found is None:
+            return None
+        said = Joining.model_validate(seal.Box(seal.sub(found[1], "join")).open_json(f"join|{body.pub}", body.box))
+        ours, link = seal.agree(found[1], body.pub)
+        # notice 是服务器自己写的提醒，不收对方报来的
+        info = {key[:30]: value[:200] for key, value in said.info.items() if key != "notice"}
+        joined = store.join(body.tag, link, info, said.device)
+        return joined and (*joined, said, ours, link)
+
+    try:
+        assist, sid, said, ours, link = await _try_tag(who, body.tag, accept)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="验证没有通过") from exc
     await asyncio.to_thread(guard.joined, assist)  # 要在她看到对方的任何东西之前
-    broker.set_allow(assist["id"], body.allow)
+    broker.set_allow(assist["id"], said.allow)
     broker.touch(assist["id"])
     logger.info("[远程协助] %s 连上了", assist["id"])
     notify.joined(assist["id"])
-    return {"token": token, "seconds_left": max(0, int(assist["ends_at"] - time.time())), "consent_seconds": broker.CONSENT_SECONDS}
+    return {"pub": ours, "box": seal.Box(seal.sub(link, "joined")).close_json("joined", {
+        "sid": sid, "seconds_left": max(0, int(assist["ends_at"] - time.time())), "consent_seconds": broker.CONSENT_SECONDS})}
 
 
 @client.post(f"{CLIENT}/poll")
 async def client_poll(request: Request):
-    assist = await _client(request)
-    body = await _body(request, Poll)
-    broker.set_allow(assist["id"], body.allow)
+    call = await _call("poll", request)
+    if call.assist["state"] != "connected":
+        return call.answer(**_over(call.assist))
+    body, assist = call.read(Poll), call.assist
+    if call.newest:
+        broker.set_allow(assist["id"], body.allow)
     found, live = await broker.poll(assist["id"], body.have)
     now = await asyncio.to_thread(store.get, assist["id"])
     if now is None or now["state"] != "connected":
-        raise HTTPException(status_code=410, detail=(now or {}).get("end_reason") or "协助已经结束")
+        return call.answer(**_over(now))
     op: Optional[Dict[str, Any]] = found and {key: found[key] for key in ("id", "kind", "title", "reason", "impact", "args")}
-    return {"op": op, "live": live, "seconds_left": max(0, int(now["ends_at"] - time.time()))}
+    return call.answer(op=op, live=live, seconds_left=max(0, int(now["ends_at"] - time.time())))
 
 
 @client.post(f"{CLIENT}/result")
 async def client_result(request: Request):
-    assist = await _client(request)
+    # 占位在解开之前，按来源算：不然一堆大的假请求能把内存占满
+    who = limits.source(request)
     try:
-        with _sending.hold(assist["id"], RESULTS_EACH, RESULTS_TOTAL):
-            body = await _body(request, Result, BIG)
-            return {"ok": await broker.finish(assist["id"], body.op_id, body.state, body.text, body.image)}
+        with _sending.hold(who, RESULTS_EACH, RESULTS_TOTAL):
+            call = await _call("result", request, BIG)
+            if call.assist["state"] != "connected":
+                return call.answer(**_over(call.assist))
+            body = call.read(Result)
+            return call.answer(ok=await broker.finish(call.assist["id"], body.op_id, body.state, body.text, body.image))
     except limits.Busy as exc:
         raise HTTPException(status_code=503, detail="前面的结果还没传完，过一会儿再试") from exc
     except ValueError as exc:
@@ -452,10 +528,11 @@ async def client_result(request: Request):
 
 @client.post(f"{CLIENT}/leave")
 async def client_leave(request: Request):
-    assist = await _client(request)
-    await broker.end(assist["id"], "对方断开了")
-    notify.left(assist["id"])
-    return {"ok": True}
+    call = await _call("leave", request)
+    if call.assist["state"] == "connected":
+        await broker.end(call.assist["id"], "对方断开了")
+        notify.left(call.assist["id"])
+    return call.answer(ok=True)
 
 
 router.include_router(client)
