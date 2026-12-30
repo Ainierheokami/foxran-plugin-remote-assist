@@ -35,7 +35,9 @@
                 <p class="text-xs text-muted-foreground">这里没勾的，对方给了她也用不了，正在跑的那一步要等它做完；勾了的，还是要对方在自己电脑上同意。操作键盘鼠标要先能看屏幕，两项会一起勾</p>
               </div>
               <label class="flex items-start gap-2 text-sm"><input v-model="config.owner_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
-                <span>只听发起的人<span class="block text-xs text-muted-foreground">协助放在发起人和她的私聊里进行，群里看不到内容。关掉后，超管在群里发起的就留在群里，那里的超管都能指挥，群友也看得到结果</span></span></label>
+                <span>只听发起的人<span class="block text-xs text-muted-foreground">在群里发起的就在群里做，别人插话她不照做。关掉后，群里的超管也能指挥</span></span></label>
+              <label class="flex items-start gap-2 text-sm"><input v-model="config.to_private" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
+                <span>群里发起的搬到私聊里做<span class="block text-xs text-muted-foreground">不勾时，配对码和她查到的内容都发在群里，大家看得到。勾上后群里什么都不留，但她要主动私聊发起的人，有的平台（如 QQ）可能因此封号</span></span></label>
               <div role="radiogroup" aria-labelledby="ra-share" class="space-y-2">
                 <p id="ra-share" class="text-sm font-medium">谁能把协助分享给别人</p>
                 <label v-for="[value, label, about] in sharers" :key="value" class="flex items-start gap-2 text-sm"><input v-model="config.share" type="radio" name="ra-share" :value="value" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
@@ -151,12 +153,12 @@ const button = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted
 const group = 'space-y-4 rounded-lg border p-4'
 const small = 'rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50'
 const field = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; share?: 'owner' | 'admin'; local_use?: 'admin' | 'listed' | 'anyone'; local_people?: string[]; feed_control?: boolean; guard_game?: boolean; guard_game_server?: string; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; hands?: boolean; hands_model?: string; hands_effort?: 'none' | 'low' | 'medium' | 'high'; [limit: string]: string | number | boolean | string[] | undefined }
+type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; share?: 'owner' | 'admin'; local_use?: 'admin' | 'listed' | 'anyone'; local_people?: string[]; feed_control?: boolean; guard_game?: boolean; guard_game_server?: string; chat_kinds?: string[]; owner_only?: boolean; to_private?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; hands?: boolean; hands_model?: string; hands_effort?: 'none' | 'low' | 'medium' | 'high'; [limit: string]: string | number | boolean | string[] | undefined }
 const starts = [
   ['off', '不许', '她不能在聊天里发起，要到网页上新建。已经连着的不会断'],
   ['admin', '只有超管', '别人叫她发起，她会拒绝'],
   ['listed', '超管和指定的人', '在下面写上他们的账号'],
-  ['anyone', '所有人', '配对码只私聊给本人。程序分不清连的是谁的电脑：有人可能拿你的网址去连别人的，对方会看到是谁发起的'],
+  ['anyone', '所有人', '程序分不清连的是谁的电脑：有人可能拿你的网址去连别人的，对方会看到是谁发起的'],
 ]
 const sharers = [
   ['owner', '发起的人自己', '他跟她说一声就能分享给别人或一个群，随时能收回，协助结束就没了'],

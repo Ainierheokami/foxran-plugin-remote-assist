@@ -98,25 +98,37 @@ def turn_of(session_ctx: Any) -> Turn:
 def not_theirs(assist: Dict[str, Any], turn: Turn) -> str:
     """这个会话自己的协助，这一轮不能指挥就返回原因，能指挥返回空。
 
-    聊天里发起的多半绑在发起人和她的私聊上：那里只有他，剩下的只要认出不是他本人的轮次（别的会话传来的话、她自己起意）。
+    在群里做的，看这一轮在回应谁的话，插话的、和别人的话并在一起的都不算他的；
+    在私聊里做的那里只有他，剩下的只要认出不是他本人的轮次（别的会话传来的话、她自己起意）。
     不用宿主的 access.refuse：它会记住这一步，一小时里连发起人自己要做也拦。"""
-    from app.projects.access import _is_admin
-
     starter = store.starter(assist["id"])
     if not from_chat(assist) or not starter:
         return "" if turn.admin() else "只有超管可以操作对方的电脑。"
     if turn.platform == "webui":  # 网页里只有他自己
         return ""
-    if (starter.get("conversation") or {}).get("scope") != "private":  # 超管在群里发起，设置里说留在群里
-        if config.load_config().owner_only:
-            return "设置改成了只听发起的人，协助要在私聊里做。先用 end 结束这一次，再重新发起。"
-        return "" if turn.admin() else "只有超管可以操作对方的电脑，刚才说话的不是超管。"
     owner = store.account(starter)
-    if [(turn.platform, who) for who in turn.people] != [owner]:
+    if (starter.get("conversation") or {}).get("scope") != "private":  # 留在群里做的
+        if not config.load_config().owner_only and turn.admin():
+            return ""
+        if not is_owner(assist, turn):
+            return "这次协助只听发起的人的。这一轮不是他在说话，或者和别人的话并在了一起，让他自己单独说一次。"
+    elif [(turn.platform, who) for who in turn.people] != [owner]:
         return "这次协助只听发起的人的。这一轮不是他本人在说话，等他自己在这个私聊里开口。"
-    if store.by_admin(starter) and not any(_is_admin(turn, *who) for who in accounts(owner)) and not may_start(owner, False):
-        return "发起的人已经不是超管了，不能再操作对方的电脑。"
-    return ""
+    return "发起的人已经不是超管了，不能再操作对方的电脑。" if _demoted(starter, turn) else ""
+
+
+def _demoted(starter: Dict[str, Any], turn: Turn) -> bool:
+    from app.projects.access import _is_admin
+
+    owner = store.account(starter)
+    return store.by_admin(starter) and not any(_is_admin(turn, *who) for who in accounts(owner)) and not may_start(owner, False)
+
+
+def follows(assist: Dict[str, Any], turn: Turn) -> bool:
+    """主人在别的聊天里开口，也能用他自己连上的那台。设置里要求内容不进群的，群里不行。"""
+    if config.load_config().to_private and getattr(turn.conversation, "scope", "") != "private":
+        return False
+    return from_chat(assist) and is_owner(assist, turn) and not _demoted(store.starter(assist["id"]), turn)
 
 
 def is_owner(assist: Dict[str, Any], turn: Turn) -> bool:
@@ -182,7 +194,7 @@ def _listed(who: Account, names: List[str]) -> bool:
 
 
 def asker(session_ctx: Any) -> str:
-    """是谁要在聊天里发起；分不清就是空的。配对码会私聊给这个账号，以后也只听他的。"""
+    """是谁要在聊天里发起；分不清就是空的。以后只听这个账号的，设置里说搬到私聊时配对码也只给他。"""
     from app.projects.access import _requesters, superadmin_id
 
     notes = getattr(session_ctx, "session_notes", None) or {}

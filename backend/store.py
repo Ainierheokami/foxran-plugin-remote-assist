@@ -428,7 +428,10 @@ def show_to(assist_id: str, session_id: str, share_id: int) -> None:
     """记下这个会话要看到对方的内容了。"""
     with _lock, closing(_connect()) as db, db:
         if db.execute("SELECT 1 FROM shown WHERE assist_id=? AND session_id=? AND share_id=?", (assist_id, session_id, share_id)).fetchone() is None:
-            db.execute("INSERT INTO shown(assist_id,session_id,share_id) SELECT assist_id,?,id FROM shares WHERE id=? AND assist_id=?", (session_id, share_id, assist_id))
+            if share_id:
+                db.execute("INSERT INTO shown(assist_id,session_id,share_id) SELECT assist_id,?,id FROM shares WHERE id=? AND assist_id=?", (session_id, share_id, assist_id))
+            else:  # 主人自己在别的聊天里接着用
+                db.execute("INSERT INTO shown(assist_id,session_id,share_id) VALUES (?,?,0)", (assist_id, session_id))
 
 
 def shown() -> Set[tuple[str, str]]:

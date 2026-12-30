@@ -42,7 +42,8 @@ class RemoteAssistConfig(BaseModel):
     chat_people: List[str] = []  # listed 时除了超管还有谁，写成 平台:账号
     chat_kinds: List[Literal["folder", "screenshot", "run", "write_file", "control"]] = list(KINDS)
     share: Literal["owner", "admin"] = "owner"  # 谁能把一次协助分享给别人
-    owner_only: bool = True  # 超管在群里发起的也搬到私聊里做，只听他一个人的；不是超管发起的一直这样
+    owner_only: bool = True  # 留在群里做的，只听发起人的；关掉后超管们也能指挥
+    to_private: bool = False  # 群里发起的搬到发起人和她的私聊里做。默认不搬：她主动私聊别人，有的平台会封号
     max_open: int = 20
     max_connected: int = 10
     tries_per_source: int = 10

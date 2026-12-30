@@ -35,6 +35,7 @@ def _joined_text(assist: Dict[str, Any]) -> str:
     return "\n".join([
         f"【系统事件：远程协助连上了】对方填了配对码、点了同意，还有大约 {left} 分钟。",
         *place.describe(assist),
+        *(["配对码发在群里，连上的不一定是发起人的电脑：说连上的时候带上电脑名，让他认得出来。"] if place.in_group(assist) else []),
         _RULES,
         "接下来由你决定：跟发起的人说一声连上了，或者先用 remote_computer 查和他说的问题有关的情况，再把查到的告诉他。还不知道要解决什么就先问，别乱翻。",
     ])

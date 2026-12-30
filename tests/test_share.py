@@ -78,7 +78,7 @@ async def test_only_the_owner_until_he_shares(shared):
     for ctx in (tell(shared.other, "8"), tell(shared.admin, "42"), tell(shared.group, "7"), tell(shared.group, "42")):
         for action in ({"action": "query", "name": "system"}, {"action": "run", "command": "x", "title": "x", "reason": "x"}, {"action": "end"}):
             assert "没有连着" in (await do(**action, session_ctx=ctx)).error
-        assert places.assisted_place(ctx).facts == [places.AWAY, places.WHICH] and guard.of(ctx.session_id) is None
+        assert places.assisted_place(ctx).facts == [places.unlinked(), places.WHICH] and guard.of(ctx.session_id) is None
     assert (await shared.look(tell(shared.mine, "7"))).data == "Windows 11"
 
 
@@ -364,7 +364,7 @@ async def test_the_overview_says_when_the_owner_cannot(web, place):  # noqa: F81
     assert "不是超管" in (await note()).json()["devices"][0]["owner"]["note"]
 
 
-@pytest.mark.parametrize("owner_only,note", [(True, "重新发起"), (False, "在群 100 里用")])
+@pytest.mark.parametrize("owner_only,note", [(True, "在群 100 里用，只听他的"), (False, "那里的超管也能指挥")])
 async def test_the_overview_of_one_left_in_a_group(web, place, owner_only, note):  # noqa: F811
     settings(owner_only=owner_only)
     store.create("甲", "小林", 60, "群会话", starter={"user_id": "42", "user_name": "人42", "admin": True, "conversation": {"platform": "onebot", "scope": "group", "id": "100"}})

@@ -511,11 +511,11 @@ def chat_session(session_id, scope, who, **values):
 
 @pytest.fixture
 def chats(web, monkeypatch):
-    """群 100，超管 42，和他有私聊；7 是群友。"""
+    """群 100，超管 42，和他有私聊；7 是群友。设置里打开了搬到私聊。"""
     from app.projects import access
     from app.tasks.core import wake
 
-    config.save_config(config.RemoteAssistConfig(site_url="https://help.example.com"))
+    config.save_config(config.RemoteAssistConfig(site_url="https://help.example.com", to_private=True))
     monkeypatch.setattr(access, "_is_admin", lambda _ctx, _platform, uid: str(uid) == "42")
     group = chat_session("onebot:1:group:100", "group", "100", session_notes={"current_user_id": "42", "current_user_name": "老王"})
     private = chat_session("onebot:1:user:42", "private", "42", session_notes={"current_user_id": "42", "current_user_name": "老王"})

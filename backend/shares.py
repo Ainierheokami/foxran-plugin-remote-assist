@@ -21,7 +21,7 @@ logger = setup_logger(__name__)
 LEVELS = {"watch": "只能看", "operate": "能操作"}
 WATCH = ("query", "list_dir", "read_file", "screenshot", "windows")  # 只能看的也能做的
 GONE, LOWERED = "分享收回了", "分享改成了只能看"
-NONE = "这个会话没有连着别人的电脑。在群里发起的，要到发起人的私聊里接着做；还没发起就用 start，或者让用户在网页「远程协助」里新建一次。"
+NONE = "这个会话没有连着别人的电脑。之前搬到私聊里做的，要到那个私聊里接着做；还没发起就用 start，或者让用户在网页「远程协助」里新建一次。"
 # 主人的话往回找多久、几条
 SAID_SECONDS, SAID_MESSAGES = 3600, 8
 
@@ -41,6 +41,7 @@ class Grant:
     mine: bool = False  # 这一轮就是主人本人
     group: bool = False
     name: str = ""  # 替谁做的
+    away: bool = False  # 主人在别的聊天里连上的，在这里接着用
 
     def lost(self, operate: bool = False) -> str:
         """分享还在不在、还够不够；没问题返回空。"""
@@ -66,12 +67,11 @@ def owner(assist: Dict[str, Any], starter: Dict[str, Any]) -> Dict[str, str]:
     if not said["account"]:
         return {**said, "note": "在网页的对话里用"}
     saved = starter["conversation"]
-    if saved.get("scope") != "private":
-        return {**said, "note": "设置改成了只听发起的人，这次用不了了，要结束后重新发起" if config.load_config().owner_only else f"在群 {saved.get('id')} 里用，那里的超管都能指挥"}
     from app.inbound.events import ConversationRef
 
     turn = Turn(assist["session_id"], platform, ConversationRef(**saved), people=(user_id,), current=user_id, spoke=True)
-    return {**said, "note": rules.not_theirs(assist, turn) or "在和她的私聊里用"}
+    group = f"在群 {saved.get('id')} 里用，{'只听他的' if config.load_config().owner_only else '那里的超管也能指挥'}"
+    return {**said, "note": rules.not_theirs(assist, turn) or ("在和她的私聊里用" if saved.get("scope") == "private" else group)}
 
 
 def own(turn: Turn) -> tuple[Optional[Grant], str]:
@@ -109,9 +109,26 @@ def _shared(turn: Turn) -> List[Grant]:
 
 
 def grants(turn: Turn) -> List[Grant]:
-    """这一轮能用的，自己的在前面。"""
-    mine, _ = own(turn)
-    return [*([mine] if mine else []), *(item for item in _shared(turn) if mine is None or item.assist["id"] != mine.assist["id"])]
+    """这一轮能用的，先用哪台的排在前面：这个聊天里连着的、主人在别处连着的、这个聊天里没连上或结束了的、别人分享来的。"""
+    found: Dict[str, Grant] = {}
+    for item in sorted([*filter(None, [own(turn)[0]]), *followed(turn), *_shared(turn)], key=_order):
+        found.setdefault(item.assist["id"], item)
+    return list(found.values())
+
+
+def _order(item: Grant) -> int:
+    if item.share_id:
+        return 3
+    return 1 if item.away else 0 if item.assist["state"] == "connected" else 2
+
+
+def followed(turn: Turn) -> List[Grant]:
+    """主人自己在别的聊天里连上、现在还连着的。没人开口的轮次（定时的、后台做完叫醒的），要他已经在这个聊天里用过。"""
+    if turn.subagent or turn.replay or turn.platform == "webui" or not turn.people:
+        return []
+    used = set() if turn.spoke else store.shown()
+    return [Grant(assist, turn.session_id, mine=True, away=True, name=turn.name) for assist in store.connected()
+            if assist["session_id"] != turn.session_id and (turn.spoke or (assist["id"], turn.session_id) in used) and rules.follows(assist, turn)]
 
 
 def listed(items: List[Grant]) -> str:
@@ -129,17 +146,17 @@ def reach(turn: Turn, device: str = "") -> Grant:
     if not items:
         raise CannotUse(own(turn)[1])
     if len(items) > 1 and not device:
-        if not items[0].share_id and items[0].assist["state"] != "ended":
+        if not items[0].share_id and not items[0].away and items[0].assist["state"] != "ended":
             return items[0]
-        items = [item for item in items if item.share_id]  # 自己的已经结束了
+        items = [item for item in items if item.away] or [item for item in items if item.share_id]  # 这个聊天自己的已经结束了
     if len(items) > 1:
         raise CannotUse(f"能用的不止一台，先问清楚是哪台，再写 device（名字或编号）：{listed(items)}")
     return items[0]
 
 
 def shown(grant: Grant) -> Grant:
-    """要给她看这台电脑的东西之前叫：靠分享用的会话也标上防护。"""
-    if grant.share_id:
+    """要给她看这台电脑的东西之前叫：不是在这个会话里连上的，也标上防护。"""
+    if grant.share_id or grant.away:
         guard.shared(grant.assist, grant.session_id, grant.share_id)
     return grant
 

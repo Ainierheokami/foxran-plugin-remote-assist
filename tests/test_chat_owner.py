@@ -75,7 +75,8 @@ def place(web, monkeypatch, tmp_path):
 
 
 def settings(**values):
-    config.save_config(config.validate({"site_url": URL, **values}))
+    """这个文件多半在测搬到私聊的；留在群里的写 to_private=False。"""
+    config.save_config(config.validate({"site_url": URL, "to_private": True, **values}))
 
 
 def start(ctx, **more):
@@ -200,7 +201,7 @@ async def test_a_confirmed_account_leads_to_his_private_chat(web, place):
     assert (await start(place.speak("member"))).success
     [assist] = store.list_assists()
     assert assist["session_id"] == "onebot:1:user:7" and store.starter(assist["id"])["user_id"] == "7"
-    config.save_config(config.RemoteAssistConfig(site_url=URL))
+    config.save_config(config.RemoteAssistConfig(site_url=URL, to_private=True))
     place.admins.add("member")
     assert not (await start(place.speak("member"))).success  # 只许超管时，私聊那个号自己也得是超管
 
@@ -263,25 +264,143 @@ async def test_only_his_own_records_of_the_same_computer(web, place):
     assert len(all_of_it) == 3  # 超管照旧
 
 
-async def test_staying_in_the_group_is_for_superadmins(web, place):
-    settings(chat_start="anyone", owner_only=False)
+def group_code(place):
+    return code_in(place.group.core.sender[-1])
+
+
+async def test_it_stays_in_the_group_and_nobody_is_messaged_in_private(web, place):
+    settings(chat_start="anyone", to_private=False)
+    done = await start(place.speak("9"), computer="我的电脑")  # 没私聊过也行
+    code = group_code(place)
+    assert done.success and code not in done.data and "群里" in done.data and "别的人不要填" in place.group.core.sender[0]
+    assert code not in str([message.content for message in place.group.core.log.messages])  # 只发出去，不留在记录里
+    side = await join(web, code, computer="PC-1")
+    while not web.woken:
+        await asyncio.sleep(0.01)
+    [(session, told)] = web.woken
+    assert session == place.group.session_id and "带上电脑名" in told and "我的电脑" in told
+    seen, _ = await asyncio.gather(look(place.speak("9")), answer(web, side, state="done", text="Windows 11"))
+    assert seen.data == "Windows 11"
+    assert all(item.core.sender == [] for item in place.privates.values())
+    assert (await do(action="end", session_ctx=place.speak("9"))).success
+
+
+async def test_in_the_group_only_the_one_who_started_it(web, place):
+    from remote_assist_plugin_under_test.backend.place import assisted_place
+
+    settings(chat_start="anyone", to_private=False)
     assert (await start(place.speak("7"))).success
-    assert store.for_session(place.group.session_id) is None  # 不是超管发起的，照样搬到私聊
+    side = await join(web, group_code(place))
+    for people in (["8"], ["42"], ["7", "8"], ["relay"]):
+        assert "只听发起的人" in (await look(place.speak(*people))).error, people
+        assert not (await do(action="history", session_ctx=place.speak(*people))).success
+    assert "不能顶掉" in (await start(place.speak("8"))).error
+    assert "只听他的" in assisted_place(place.speak("8")).facts[0]
+    assert "在这个群里做，只听发起人" in " ".join(assisted_place(place.speak("7")).facts)
+    group = place.speak("7")
+    group.session_notes["current_user_id"] = "8"  # 7 托付的活在做，8 在旁边说话
+    seen, _ = await asyncio.gather(look(group), answer(web, side, state="done", text="好"))
+    assert seen.success
+    assert (await do(action="end", session_ctx=place.speak("42"))).success  # 超管总能结束
+    assert "start" in " ".join(assisted_place(place.speak("8")).facts)  # 结束了，别人就能发起自己的
+    assert (await start(place.speak("8"))).success
+
+
+async def test_his_own_computer_follows_him(web, place):
+    """私聊里连上的，到群里说也能接着用；别人不行，光说句话也不让那个群进防护。"""
+    from remote_assist_plugin_under_test.backend import guard
+    from remote_assist_plugin_under_test.backend.place import assisted_place
+
+    settings(chat_start="anyone", to_private=False)
+    assert (await start(place.privates["7"])).success
+    side = await join(web, code_in(place.privates["7"].core.sender[-1]), computer="PC-1")
+    facts = " ".join(assisted_place(place.speak("7")).facts)
+    assert "PC-1" in facts and "不用重新配对" in facts and guard.of(place.group.session_id) is None
+    again = await start(place.speak("7"))
+    assert not again.success and "已经连着了" in again.error
+    for people in (["8"], ["42"], ["7", "8"]):
+        assert "没有连着" in (await look(place.speak(*people))).error, people
+    def woken():
+        group = place.speak("7")
+        group.session_notes["current_task_message_ids"] = ["job-done"]  # 没有人开口，是叫醒的
+        return group
+
+    assert not (await look(woken())).success
+    seen, _ = await asyncio.gather(look(place.speak("7")), answer(web, side, state="done", text="Windows 11"))
+    assert seen.data == "Windows 11" and guard.of(place.group.session_id) is not None
+    seen, _ = await asyncio.gather(look(woken()), answer(web, side, state="done", text="接着看"))  # 用过了，后台做完能接着
+    assert seen.data == "接着看"
+    settings(chat_start="anyone", to_private=True)  # 要求内容不进群的，群里就不行
+    assert not (await look(place.speak("7"))).success
+    settings(chat_start="anyone", to_private=False)
+    assert (await do(action="end", session_ctx=place.speak("7"))).success
+    assert store.for_session(place.privates["7"].session_id)["state"] == "ended"
+
+
+async def test_a_waiting_one_here_does_not_hide_the_connected_one(web, place):
+    settings(chat_start="anyone", to_private=False)
+    assert (await start(place.privates["42"])).success
+    side = await join(web, code_in(place.privates["42"].core.sender[-1]), computer="PC-1")
+    assert (await start(place.speak("42"), computer="另一台")).success  # 超管能再连一台
+    seen, _ = await asyncio.gather(look(place.speak("42")), answer(web, side, state="done", text="好"))
+    assert seen.success
+    place.admins.discard("42")
+    settings(chat_start="admin", to_private=False)
+    assert not (await look(place.speak("42"))).success
+
+
+async def test_the_wake_in_the_group_counts_as_him(web, place, monkeypatch):
+    from app.tasks.core import wake
+
+    settings(chat_start="anyone", to_private=False)
+    monkeypatch.setattr(notify, "_wake", REAL_WAKE)
+    given = []
+
+    async def revive(session_id, **_):
+        return place.group if session_id == place.group.session_id else None
+
+    async def deliver(session, text, **more):
+        given.append((session.session_id, more))
+
+    monkeypatch.setattr(wake, "revive_session", revive)
+    monkeypatch.setattr(wake, "deliver_system_event", deliver)
+    assert (await start(place.speak("7"))).success
+    side = await join(web, group_code(place))
+    while notify._tasks:
+        await asyncio.gather(*notify._tasks)
+        await asyncio.sleep(0)
+    [(session_id, more)] = given
+    assert session_id == place.group.session_id and more["user_id"] == "7"
+    group = place.speak("8")  # 叫醒时最后说话的是别人
+    group.session_notes.update(more["user_context"])
+    seen, _ = await asyncio.gather(look(group), answer(web, side, state="done", text="好"))
+    assert seen.success
+
+
+async def test_when_the_group_cannot_be_reached_nothing_is_made(web, place):
+    settings(chat_start="anyone", to_private=False)
+    place.group.core.sender.broken = True
+    failed = await start(place.speak("7"))
+    assert "到私聊里" in failed.error and store.list_assists() == []
+
+
+async def test_superadmins_in_the_group_too(web, place):
+    settings(chat_start="anyone", owner_only=False, to_private=False)
     assert (await start(place.speak("42"))).success
-    assist = store.for_session(place.group.session_id)
     assert "不能顶掉" in (await start(place.speak("43"))).error
-    side = await join(web, code_in(place.privates["42"].core.sender[-1]))
+    side = await join(web, group_code(place))
     for who in ("42", "43"):
         seen, _ = await asyncio.gather(look(place.speak(who)), answer(web, side, state="done", text="好"))
         assert seen.success
     assert not (await look(place.speak("7"))).success and not (await do(action="end", session_ctx=place.speak("7"))).success
-    group = place.speak("42")
-    group.session_notes["current_user_id"] = "7"  # 42 托付的活在做，7 在旁边说话
-    seen, _ = await asyncio.gather(look(group), answer(web, side, state="done", text="好"))
-    assert seen.success and not (await look(place.speak("42", "7"))).success  # 话并在一轮里就分不清了
-    settings(owner_only=True)  # 马上生效
-    assert "重新发起" in (await look(place.speak("42"))).error and store.get(assist["id"])["state"] == "connected"
-    assert (await do(action="end", session_ctx=place.speak("43"))).success  # 超管总能结束
+    assert not (await look(place.speak("42", "7"))).success  # 话并在一轮里就分不清了
+    settings(owner_only=True, to_private=False)  # 马上生效
+    assert "只听发起的人" in (await look(place.speak("43"))).error
+    seen, _ = await asyncio.gather(look(place.speak("42")), answer(web, side, state="done", text="好"))
+    assert seen.success
+    place.admins.discard("42")
+    settings(chat_start="admin", to_private=False)
+    assert "已经不是超管" in (await look(place.speak("42"))).error
 
 
 async def test_no_longer_a_superadmin(web, place):

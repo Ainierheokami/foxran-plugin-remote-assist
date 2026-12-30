@@ -1,7 +1,8 @@
 """在聊天里发起一次协助。
 
-群里开口发起的，协助也绑在发起人和她的私聊上，之后都在那边做，群里什么都不留。只有超管发起、设置里又关了「只听发起的人」，
-才留在发起的那个聊天。配对码只私聊发给发起人本人，发不过去就不建，也不写进工具结果（工具结果会留在历史里）。
+在哪发起就在哪做：群里发起的，配对码发在群里，之后也在群里说，只听发起人的。她主动私聊别人，有的平台会封号。
+群里别人拿了配对码，连上的也只是他自己的电脑。设置里打开「搬到私聊」的，才绑到发起人和她的私聊上，群里什么都不留。
+配对码不写进聊天记录和工具结果；发不出去就不建。
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from typing import Any, Optional
 
 from app.logger import setup_logger
 
-from . import broker, config, program, rules, store
+from . import broker, config, program, rules, shares, store
 from .api import invite
 
 logger = setup_logger(__name__)
@@ -44,12 +45,12 @@ def _private_session_of(platform: str, user_id: str) -> Optional[tuple[str, str,
     return None
 
 
-async def _private_chat(session_ctx: Any, user_id: str) -> Any:
-    """能把配对码私下交给发起人的会话。网页里返回 None：那里本来就只有他自己。"""
+async def _where(session_ctx: Any, user_id: str) -> Any:
+    """配对码发到哪、协助在哪做。网页里返回 None：那里的工具结果本来就只有他自己看。"""
     if str(getattr(session_ctx, "platform", "") or "") == "webui":
         return None
     conversation = getattr(session_ctx, "conversation", None)
-    if conversation is not None and conversation.scope == "private":
+    if conversation is not None and conversation.scope == "private" or not config.load_config().to_private:
         return session_ctx
 
     from app.tasks.core.wake import revive_session
@@ -63,16 +64,16 @@ async def _private_chat(session_ctx: Any, user_id: str) -> Any:
     # 拿到的必须真是和他本人的私聊，拿不准就当没有
     where = getattr(session, "conversation", None)
     if where is None or where.scope != "private" or str(where.id) != found[1]:
-        raise CannotStart("配对码不能发在群里，但你和发起人还没有私聊过，私聊发不过去。让他先私聊你说一句话，再到这里重新发起；也可以直接在私聊里发起。")
+        raise CannotStart("设置里要求协助搬到私聊里做，但你和发起人还没有私聊过，私聊发不过去。让他先私聊你说一句话，再到这里重新发起；也可以直接在私聊里发起。")
     return session
 
 
-async def _hand_over(session: Any, name: str, text: str, notice: str = "") -> None:
+async def _hand_over(session: Any, name: str, text: str, notice: str = "", to: str = "把下面这段整段转给电脑主人") -> None:
     from app.message import MessageChain
     from app.outbound.reply import send_reply
 
     core = session.core
-    await send_reply(core, MessageChain([f"{f'「{name}」的' if name else ''}远程协助建好了，{notice}把下面这段整段转给电脑主人："]))
+    await send_reply(core, MessageChain([f"{f'「{name}」的' if name else ''}远程协助建好了，{notice}{to}："]))
     # 带配对码的这段只发出去，不写进聊天记录
     if not await core.sender.send_message(MessageChain([text])):
         raise RuntimeError("没有可用的发送通道")
@@ -130,13 +131,17 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
     site, problem = config.site()
     if problem:
         raise CannotStart(f"发不出下载链接。{problem}。")
+    connected = [] if on_web else [item.assist["name"] for item in await asyncio.to_thread(shares.followed, rules.turn_of(session_ctx))]
+    if connected and name.strip() in ("", *connected):
+        raise CannotStart(f"他的「{'」「'.join(connected)}」已经连着了，在这里就能直接用，不用重新配对。真要再连另一台，就在 computer 里写上那台叫什么。")
     minutes = minutes or settings.minutes
     if starter["admin"]:
         operator = (operator.strip() or settings.shown_operator())[:30]
     else:
         operator, minutes = _signed(settings.shown_operator(), starter), min(minutes, settings.minutes)
-    target = await _private_chat(session_ctx, starter["user_id"])
-    moved = target is not None and target is not session_ctx and (settings.owner_only or not starter["admin"])
+    target = await _where(session_ctx, starter["user_id"])
+    moved = target is not None and target is not session_ctx
+    in_group = target is session_ctx and getattr(getattr(target, "conversation", None), "scope", "") != "private"
     if moved:
         starter = {**starter, "user_id": str(target.conversation.id), **conversation_params(target)}
         session_id = str(target.session_id)
@@ -162,15 +167,21 @@ async def start(session_ctx: Any, name: str, minutes: int, operator: str) -> str
     if target is None:
         return f"建好了。把下面这段原样给用户，让他整段转给电脑主人：\n\n{text}\n\n对方连上时会在这里叫醒你，不用守着等。{notice}"
     try:
-        # 群里不提查到的内容，留不留记录就直接在私聊里告诉他
-        await _hand_over(target, assist["name"], text, ("之后的事也在这里说。" + (_KEPT if notice else "")) if moved else "")
+        if in_group:
+            await _hand_over(target, assist["name"], text, to="在要帮忙的那台电脑上照下面的做，别的人不要填")
+        else:  # 群里不提查到的内容，留不留记录就直接在私聊里告诉他
+            await _hand_over(target, assist["name"], text, ("之后的事也在这里说。" + (_KEPT if notice else "")) if moved else "")
     except Exception as exc:
         await broker.end(assist["id"], "说明没有发出去")
         await asyncio.to_thread(store.delete, assist["id"])
         logger.warning("[远程协助] %s 的说明没有发出去：%s", assist["id"], type(exc).__name__)
-        raise CannotStart("私聊没有发出去，这次没有建。让他先私聊你说一句话再重新发起，配对码别发在群里。") from exc
+        raise CannotStart("配对码没能发到群里，这次没有建。过一会儿再试，或者让他到私聊里跟你发起。" if in_group else
+                          "私聊没有发出去，这次没有建。让他先私聊你说一句话再重新发起。") from exc
     if moved:
         return ("建好了，下载链接和配对码已经私聊发给发起人，对方连上后也在那个私聊里叫醒你、接着做。"
                 "在这里只回一句“私聊里说”，别提是谁的电脑、配对码和之后查到的东西。")
-    where = "已经发在这个私聊里" if target is session_ctx else "已经私聊发给发起人，群里不要提配对码"
-    return f"建好了。下载链接和配对码{where}，由他整段转给电脑主人，{store.CODE_SECONDS // 60} 分钟内有效。对方连上时会在这里叫醒你，不用守着等；没收到的话让他先私聊你一句再重新发起。{notice}"
+    minutes_left = store.CODE_SECONDS // 60
+    if in_group:
+        return (f"建好了。下载链接和配对码已经发在这个群里，{minutes_left} 分钟内有效，不用再发一遍，也不用私聊他。连上后就在这个群里做，"
+                f"{'只听发起人的' if settings.owner_only else '听发起人和超管的'}；你说的群里都看得到，密码、私人文件这类内容别说出来。对方连上时会在这里叫醒你，不用守着等。")
+    return f"建好了。下载链接和配对码已经发在这个私聊里，由他整段转给电脑主人，{minutes_left} 分钟内有效。对方连上时会在这里叫醒你，不用守着等。{notice}"
