@@ -163,7 +163,7 @@ const sharers = [
   ['admin', '只有超管', '超管也可以在网页的协助详情里分享'],
 ]
 const locals = [['admin', '只有超管'], ['listed', '超管和指定的人'], ['anyone', '所有人']]
-const efforts = [['none', '不想，直接做（本地模型选这个最快）'], ['low', '想一下（默认）'], ['medium', '多想想，慢一些'], ['high', '想得最深，最慢']]
+const efforts = [['none', '不想，直接做（默认，最快）'], ['low', '想一下'], ['medium', '多想想，慢一些'], ['high', '想得最深，最慢']]
 const models = ref<string[]>([])
 const config = ref<Config | null>(null)
 const defaults = ref<Partial<Config>>({})

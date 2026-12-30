@@ -60,7 +60,7 @@ class RemoteAssistConfig(BaseModel):
 
     hands: bool = True  # 小循环：她说清目标，由专门的模型连着操作
     hands_model: str = ""  # 用哪个模型，空着就用排在最前面的能看图的
-    hands_effort: Literal["none", "low", "medium", "high"] = "low"
+    hands_effort: Literal["none", "low", "medium", "high"] = "none"
 
     def shown_operator(self) -> str:
         return self.operator or "Foxran 助手"

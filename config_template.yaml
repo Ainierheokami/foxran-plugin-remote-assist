@@ -79,5 +79,5 @@ hands: true
 # 用哪个模型，写模型设置里的名字，要能看图。空着就用排在最前面的能看图的；写的那个用不了时，也换成别的能看图的
 hands_model: ""
 
-# 想多深：none 不想（本地模型用这个最快）、low、medium、high
-hands_effort: low
+# 想多深：none 不想（最快，简单操作做对的不比想的少）、low、medium、high
+hands_effort: none
