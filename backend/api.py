@@ -318,10 +318,21 @@ class ConfigUpdate(BaseModel):
     config: Dict[str, Any]
 
 
+def _seeing_models() -> List[str]:
+    """小循环能选的：能聊天、能看图的模型名。"""
+    from app.config import load_model_configs
+
+    try:
+        return list(dict.fromkeys(model.name for model in load_model_configs() if {"chat", "vision"} <= set(model.tags)))
+    except Exception:
+        logger.warning("读不到模型设置", exc_info=True)
+        return []
+
+
 def _config_payload(current: config.RemoteAssistConfig) -> Dict[str, Any]:
     site, problem = config.site()
     return {"config": current.model_dump(), "defaults": config.RemoteAssistConfig().model_dump(), "site": site, "site_problem": problem,
-            "minutes_range": [config.MIN_MINUTES, config.MAX_MINUTES],
+            "hands_models": _seeing_models(), "minutes_range": [config.MIN_MINUTES, config.MAX_MINUTES],
             "limits": [{"key": key, "label": label, "min": low, "max": high} for key, (label, low, high) in config.LIMITS.items()]}
 
 

@@ -46,6 +46,24 @@
                 <span class="block text-xs text-muted-foreground">{{ range[0] }} 到 {{ range[1] }}。她也可以按你说的时间来</span></label>
             </fieldset>
           </section>
+          <section :class="group" aria-labelledby="ra-hands">
+            <h4 id="ra-hands" class="font-medium">操作键盘鼠标的方式</h4>
+            <label class="flex items-start gap-2 text-sm"><input v-model="config.hands" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0" @change="dirty = true" />
+              <span>交给专门的模型连着操作<span class="block text-xs text-muted-foreground">她说清要做什么，另一个只看屏幕、只动键鼠的模型连着做完，比她一步步来快好几倍，也省额度。它看不到你们的聊天；付款、发消息、删除这类事，或者拿不准时，会停下来交回给她。关掉就还是她自己一步步做</span></span></label>
+            <template v-if="config.hands">
+              <label class="block space-y-1.5"><span class="text-sm font-medium">用哪个模型</span>
+                <select v-model="config.hands_model" :class="field" @change="dirty = true">
+                  <option value="">自动（排在最前面的能看图的）</option>
+                  <option v-if="config.hands_model && !models.includes(config.hands_model)" :value="config.hands_model">{{ config.hands_model }}（模型设置里没有）</option>
+                  <option v-for="name in models" :key="name" :value="name">{{ name }}</option>
+                </select>
+                <span class="block text-xs text-muted-foreground">对方的画面会发给它。它用不了时，会换别的能看图的模型</span></label>
+              <label class="block space-y-1.5"><span class="text-sm font-medium">想多深</span>
+                <select v-model="config.hands_effort" :class="field" @change="dirty = true">
+                  <option v-for="[value, label] in efforts" :key="value" :value="value">{{ label }}</option>
+                </select></label>
+            </template>
+          </section>
           <section v-if="most" :class="group">
             <label class="block space-y-1.5"><span class="text-sm font-medium">最多同时连几台电脑</span>
               <input v-model.number="config.max_connected" type="number" :min="most.min" :max="most.max" :class="field" @input="dirty = true" />
@@ -133,7 +151,7 @@ const button = 'rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted
 const group = 'space-y-4 rounded-lg border p-4'
 const small = 'rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50'
 const field = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
-type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; share?: 'owner' | 'admin'; local_use?: 'admin' | 'listed' | 'anyone'; local_people?: string[]; feed_control?: boolean; guard_game?: boolean; guard_game_server?: string; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; [limit: string]: string | number | boolean | string[] | undefined }
+type Config = { site_url: string; operator: string; minutes: number; chat_start?: 'off' | 'admin' | 'listed' | 'anyone'; chat_people?: string[]; share?: 'owner' | 'admin'; local_use?: 'admin' | 'listed' | 'anyone'; local_people?: string[]; feed_control?: boolean; guard_game?: boolean; guard_game_server?: string; chat_kinds?: string[]; owner_only?: boolean; max_connected?: number; feed_enabled?: boolean; feed_lan?: boolean; feed_token?: string; hands?: boolean; hands_model?: string; hands_effort?: 'none' | 'low' | 'medium' | 'high'; [limit: string]: string | number | boolean | string[] | undefined }
 const starts = [
   ['off', '不许', '她不能在聊天里发起，要到网页上新建。已经连着的不会断'],
   ['admin', '只有超管', '别人叫她发起，她会拒绝'],
@@ -145,6 +163,8 @@ const sharers = [
   ['admin', '只有超管', '超管也可以在网页的协助详情里分享'],
 ]
 const locals = [['admin', '只有超管'], ['listed', '超管和指定的人'], ['anyone', '所有人']]
+const efforts = [['none', '不想，直接做（本地模型选这个最快）'], ['low', '想一下（默认）'], ['medium', '多想想，慢一些'], ['high', '想得最深，最慢']]
+const models = ref<string[]>([])
 const config = ref<Config | null>(null)
 const defaults = ref<Partial<Config>>({})
 const limits = ref<{ key: string; label: string; min: number; max: number }[]>([])
@@ -177,6 +197,7 @@ async function run(work: Promise<{ data: any }>, failed: string) {
     sure.value = false
     defaults.value = data.defaults
     limits.value = data.limits
+    models.value = data.hands_models || []
     range.value = data.minutes_range
     site.value = data.site
     problem.value = data.site_problem

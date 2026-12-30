@@ -58,6 +58,10 @@ class RemoteAssistConfig(BaseModel):
     guard_game: bool = True  # 用 GameSight 操作对方的电脑，对方在自己电脑上给的权限就算数，不再问超管；动服务器的照旧问
     guard_game_server: str = ""  # GameSight 在宿主 MCP 设置里的名字，空着就自己认
 
+    hands: bool = True  # 小循环：她说清目标，由专门的模型连着操作
+    hands_model: str = ""  # 用哪个模型，空着就用排在最前面的能看图的
+    hands_effort: Literal["none", "low", "medium", "high"] = "low"
+
     def shown_operator(self) -> str:
         return self.operator or "Foxran 助手"
 
@@ -141,7 +145,7 @@ def validate(raw: dict) -> RemoteAssistConfig:
     cfg.site_url, cfg.operator = cfg.site_url.strip().rstrip("/"), cfg.operator.strip()
     if cfg.site_url and (problem := _site_problem(cfg.site_url)):
         raise ValueError(f"对方打开的网址：{problem}")
-    cfg.guard_game_server = cfg.guard_game_server.strip()
+    cfg.guard_game_server, cfg.hands_model = cfg.guard_game_server.strip(), cfg.hands_model.strip()
     if len(cfg.operator) > 30:
         raise ValueError("协助人名字最多 30 个字")
     if not MIN_MINUTES <= cfg.minutes <= MAX_MINUTES:

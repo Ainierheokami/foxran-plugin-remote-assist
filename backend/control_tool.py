@@ -21,7 +21,7 @@ from app.logger import setup_logger
 from app.tools.base import BaseTool, ToolInputSchema, ToolResult, ToolType
 
 from . import live as realtime
-from . import rules, shares, store
+from . import config, rules, shares, store
 from .live import Frame, Live, LiveError
 
 logger = setup_logger(__name__)
@@ -34,10 +34,15 @@ _NAMES = {"move": "移动鼠标", "click": "点击", "down": "按住鼠标", "up
 # 每轮附给她的。人在电脑前等着，一轮要想十几秒，能省的都省
 GUIDE = (
     "你正在实时操作别人的电脑，对方坐在旁边看着，越快越好：\n"
+    "- 能说清目标的，用 do 交给小循环连着做完，比你自己一步步 act 快得多；下面几条是你自己动手时的。\n"
     "- 计划写短：一句 <summary>，接着就是动作，不写长说明；<board> 先不用更新，全部做完再一次标完。<summary> 箭头后面写这一步要做什么，会原样显示在对方的屏幕上，"
     "用对方看得懂的大白话，别写账号、聊天内容和跟这台电脑无关的事。\n"
     "- 有把握的几步一次 act 连着做完，切窗口、最小化、打开程序也写在里面。做完会自动带回新画面，别再单独 look 或截图。\n"
     "- 看清了就直接动手，别反复确认同一件事。"
+)
+HANDS_GUIDE = (
+    "小循环正在替你操作别人的电脑，做完会叫醒你，现在不用你动手，也别重复开。用户问进度就用 look 看一眼再说；"
+    "要停就 remote_control 的 stop；要换个做法或目标，用 do 写新的目标，会顶掉现在这个。"
 )
 FIRST_TOKEN_SECONDS, SAY_WITHIN_SECONDS = 45.0, 45.0
 
@@ -132,9 +137,12 @@ def _titles(steps: List[Dict[str, Any]]) -> str:
 
 
 class RemoteControlInput(ToolInputSchema):
-    action: Literal["start", "look", "parts", "act", "view", "windows", "stop"] = Field(
-        ..., description="start 开始；look 看现在的画面；parts 列出一个窗口里的按钮、输入框和文字；act 做一串动作；view 换画面范围；windows 列出屏幕和窗口；stop 结束。")
+    action: Literal["start", "do", "look", "parts", "act", "view", "windows", "stop"] = Field(
+        ..., description="start 开始；do 说清目标，由小循环连着做完（没开始会自动开始）；look 看现在的画面；parts 列出一个窗口里的按钮、输入框和文字；act 做一串动作；view 换画面范围；windows 列出屏幕和窗口；stop 结束。")
     title: str = Field("", description="给对方看的一句话：要做什么。start 必填；act 可选，换到新的一步时写。")
+    goal: str = Field("", max_length=2000, description=(
+        "do 必填：要做成什么。小循环看不到聊天，凡是它该知道的都写进来：在哪个程序里、要什么结果、要填的内容原样写、什么不能动、做到哪算完。"
+        "用户明确同意了付款、发消息、删除这类事才写进来，不写它碰到就会停下来问你。"))
     view: Optional[Dict[str, Any]] = Field(None, description=(
         "start、view 用，画面范围，五选一：{\"mode\":\"screen\",\"screen\":\"1\"} 整屏（默认主屏）；{\"mode\":\"window\",\"window\":\"编号\"} 一个窗口；"
         "{\"mode\":\"region\",\"rect\":[x,y,宽,高]} 一块区域；{\"mode\":\"target\",\"rect\":[…]} 盯住那块东西跟着走；{\"mode\":\"cursor\",\"size\":[640,360]} 鼠标周围。"
@@ -153,7 +161,8 @@ class RemoteControlTool(BaseTool):
     name: str = "remote_control"
     description: str = (
         "实时看着并用键盘鼠标操作正在接受远程协助的电脑（别人的电脑）。用 remote_computer 的查询或命令能办的先用它，非得点界面才用这个。"
-        "先 start，做完一定 stop。对方的普通窗口、网页、软件都用这个，GameSight 只管游戏。\n"
+        "点界面优先用 do：写清 title 和 goal，小循环自己看画面、连着操作，几秒一步；做完或拿不准就交回来，附上最后的画面，你核对过再告诉用户。"
+        "一件事一个 do，别拆成一步一个。要你边看边判断的才自己 start、act。做完一定 stop。对方的普通窗口、网页、软件都用这个，GameSight 只管游戏。\n"
         "- 切窗口用 front、最小化用 minimize、打开程序用 open，和后面的点击、打字连在一次 act 里，别用 Alt+Tab 一个个试。\n"
         "- 一来一回要几秒，别一步一问：有把握的几步放进一次 act，中间用 until_change 等界面出来；做完会等画面停下再给你新图。\n"
         "- 图只在紧接着的那一轮能看到，要用的位置当场记下；说没变就不再附图，想再看用 look。没变多半是没点中，别原样再点。\n"
@@ -166,12 +175,13 @@ class RemoteControlTool(BaseTool):
     result_visibility = "agent_only"
     continuation_policy = "continue_agent"
     tool_type: ToolType = "perceptual"
+    background_after: Optional[float] = 40.0  # 小循环要做一两分钟：转到后台，这期间她能接着聊
     manual_tags: List[str] = ["远程协助", "实时操控", "远程控制", "键盘鼠标", "点击", "看屏幕", "客户电脑"]
 
     args_schema = RemoteControlInput
 
     async def execute(self, action: str = "", title: str = "", view: Optional[Dict[str, Any]] = None, steps: Optional[List[Dict[str, Any]]] = None,
-                      wait: float = 0, window: str = "", device: str = "", session_ctx: Optional[Any] = None, **kwargs: Any) -> ToolResult:
+                      wait: float = 0, window: str = "", device: str = "", goal: str = "", session_ctx: Optional[Any] = None, **kwargs: Any) -> ToolResult:
         if session_ctx is None or getattr(session_ctx, "is_subagent", False):
             return self._no("实时操控只能在绑定了这次协助的会话里用。")
         try:
@@ -179,13 +189,13 @@ class RemoteControlTool(BaseTool):
         except shares.CannotUse as exc:
             return self._no(str(exc))
         await asyncio.to_thread(shares.shown, grant)
-        done = await self._do(grant, action, title, view, steps, wait, window, session_ctx)
+        done = await self._do(grant, action, title, view, steps, wait, window, goal, session_ctx)
         if done.success and isinstance(done.data, str):
             done.data = await asyncio.to_thread(shares.label, grant) + done.data
         return done
 
     async def _do(self, grant: shares.Grant, action: str, title: str, view: Optional[Dict[str, Any]], steps: Optional[List[Dict[str, Any]]],
-                  wait: float, window: str, session_ctx: Any) -> ToolResult:
+                  wait: float, window: str, goal: str, session_ctx: Any) -> ToolResult:
         assist = grant.assist
         live = realtime.current(assist["id"])
         if live is not None and live.purpose == "watch":
@@ -194,9 +204,13 @@ class RemoteControlTool(BaseTool):
             return self._no(realtime.PROGRAM_BUSY + "：脚本跑完了要接着自己操控，用 GameSight 的 remote_control_status(stop=true) 停；人也可以在网页的协助详情里点停止。")
         if live is not None and live.by is not None and live.by.session_id != grant.session_id and not (action == "stop" and grant.mine):
             return self._no(f"{live.by.name or '别人'}正在另一个聊天里操控这台电脑，等停了再来。")
-        if action == "act" and grant.level != "operate":
+        if action in ("act", "do") and grant.level != "operate":
             return self._no("主人只分享了看，不能操作。")
+        if live is not None and live.hands is not None and action in ("start", "act", "view"):
+            return self._no(f"小循环正在做「{live.hands.goal[:80]}」，{live.hands.progress()}。等它做完会告诉你；要停用 stop，要换目标用 do。")
         try:
+            if action == "do":
+                return await self._hands(grant, live, goal, view, title, session_ctx)
             if action == "start":
                 return self._yes(await self._start(grant, live, view, title, session_ctx))
             if live is None:
@@ -226,15 +240,10 @@ class RemoteControlTool(BaseTool):
     def _no(self, text: str) -> ToolResult:
         return ToolResult(self.name, False, error=text)
 
-    async def _start(self, grant: shares.Grant, live: Optional[Live], view: Optional[Dict[str, Any]], title: str, ctx: Any) -> str:
+    async def _open_live(self, grant: shares.Grant, view: Optional[Dict[str, Any]], title: str) -> Live:
         assist = grant.assist
-        if live is not None:
-            raise LiveError("已经在实时操控了，直接 look 或 act；要换范围用 view。")
         if not title.strip():
             raise LiveError("要写 title：对方会先看到它再决定同不同意。")
-        blind = not await self._sees(ctx)
-        if blind and not _reads_parts(assist):
-            raise LiveError("现在用的聊天模型看不了图，对方的程序又是旧版、读不了控件，没法操作界面。请用户给这个会话换一个能看图的模型，或者请对方重新下载程序，或者改用 remote_computer 的命令。")
         asked = {"control": grant.level == "operate" and not rules.refused(assist, "control"), "title": title.strip()[:80]}
         try:
             live = await realtime.start(assist, view, grant.level == "operate", title, by=grant)
@@ -242,10 +251,55 @@ class RemoteControlTool(BaseTool):
             await self._record(grant, "开始实时操控", asked, "refused" if isinstance(exc, realtime.Refused) else "failed", str(exc))
             raise LiveError(f"没开起来：{exc}。别接着再要，先在聊天里跟人说一声。") from exc
         await self._record(grant, "开始实时操控", asked, "done")
+        return live
+
+    async def _start(self, grant: shares.Grant, live: Optional[Live], view: Optional[Dict[str, Any]], title: str, ctx: Any) -> str:
+        assist = grant.assist
+        if live is not None:
+            raise LiveError("已经在实时操控了，直接 do、look 或 act；要换范围用 view。")
+        blind = not await self._sees(ctx)
+        if title.strip() and blind and not _reads_parts(assist):
+            raise LiveError("现在用的聊天模型看不了图，对方的程序又是旧版、读不了控件，没法操作界面。请用户给这个会话换一个能看图的模型，或者请对方重新下载程序，或者改用 remote_computer 的命令。")
+        live = await self._open_live(grant, view, title)
         only = "" if live.control else f"这一场只能看。{live.no_control}。" if live.no_control else "对方只让看，没给键盘鼠标。真要操作的话先 stop，用 remote_computer 的 request 去请（want 写 control），同意了再 start。"
         if blind:
             only += "你现在用的模型看不了图，只能靠 parts 列出来的控件操作，读不到控件的程序就做不了，别猜坐标。\n"
         return f"开始了。{only}{_listing(live.screens, live.windows)}\n{await self._picture(live, await live.latest(), ctx, again=True)}"
+
+    async def _hands(self, grant: shares.Grant, live: Optional[Live], goal: str, view: Optional[Dict[str, Any]], title: str, ctx: Any) -> ToolResult:
+        from .hands import Hands
+
+        goal = goal.strip()
+        if not config.load_config().hands:
+            raise LiveError("设置里关掉了小循环，自己用 start、act 做")
+        if not goal:
+            raise LiveError("do 要写 goal：要做成什么、做到哪算完")
+        if live is None:
+            live = await self._open_live(grant, view, title)
+        elif live.hands is not None:
+            before = live.hands
+            before.replace()
+            await asyncio.wait_for(before.finished.wait(), 10)
+        if not live.control:
+            raise LiveError(live.no_control or "对方只让看，没给键盘鼠标。用 remote_computer 的 request 去请（want 写 control）")
+
+        async def record(what: str, steps: List[Dict[str, Any]], state: str, text: str) -> None:
+            await self._record(grant, what[:80], {"steps": steps}, state, text)
+
+        hands = live.hands = Hands(live, goal, record, ctx)
+        end = await hands.run()
+        did = "\n".join(f"{number}. {line}" for number, line in enumerate(end.did[-30:], max(1, len(end.did) - 29))) or "什么都没动"
+        head = {"done": "小循环说做完了：", "ask": "小循环停下来等你决定：", "stopped": "小循环没做完："}[end.state]
+        more = {"done": "它看着屏幕自己下的结论，照最后的画面核对过再告诉用户。", "ask": "能照用户说过的话决定就写进 goal 再 do，不能就问用户。",
+                "stopped": "先看清现在的画面：换个说法再 do，或者自己 act。"}[end.state]
+        text = f"{head}{end.text}\n用了 {end.seconds:.0f} 秒，做过的：\n{did}\n{more}"
+        if live.state == "ready" and live.hands is None:
+            live.status("做完了，正在看结果" if end.state == "done" else "停下来了，正在想怎么办")
+            try:
+                text += "\n" + await self._picture(live, await live.latest(), ctx, again=True)
+            except LiveError as exc:
+                text += f"\n{exc}"
+        return self._yes(text) if end.state != "stopped" else self._no(text)
 
     async def _look(self, live: Live, wait: float, ctx: Any) -> str:
         last = _shown.get(live)
@@ -354,7 +408,11 @@ def live_work(session_ctx: Any) -> Optional[Any]:
     from app.tasks.core.live_work import LiveWork
 
     live = realtime.of_session(str(getattr(session_ctx, "session_id", "") or ""))
-    return LiveWork(live.told, GUIDE, FIRST_TOKEN_SECONDS, SAY_WITHIN_SECONDS) if live is not None else None
+    if live is None:
+        return None
+    if live.hands is not None:
+        return LiveWork(lambda stage, text: None, HANDS_GUIDE)  # 状态条归小循环写
+    return LiveWork(live.told, GUIDE, FIRST_TOKEN_SECONDS, SAY_WITHIN_SECONDS)
 
 
 async def live_picture(grant: shares.Grant, view: Optional[Dict[str, Any]], session_ctx: Any) -> Optional[str]:

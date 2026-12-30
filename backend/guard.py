@@ -407,7 +407,7 @@ def _sends(name: str, args: Params) -> bool:
         return True
     if name == "remote_control":
         steps = args.get("steps") or []
-        return bool(args.get("title")) or args.get("action") == "act" and any(not isinstance(step, dict) or step.get("do") in ("type", "key") for step in steps)
+        return bool(args.get("title") or args.get("goal")) or args.get("action") == "act" and any(not isinstance(step, dict) or step.get("do") in ("type", "key") for step in steps)
     if name == "remote_computer":
         return args.get("action") in ("start", "run", "write_file", "request", "list_dir", "read_file") or any(args.get(key) for key in ("title", "reason", "impact"))
     return False

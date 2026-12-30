@@ -324,6 +324,7 @@ class Live:
         self.can: List[str] = []  # 对方的程序会哪些后来加的本事
         self.names: Dict[int, str] = {}  # 最近列过的控件叫什么，写记录用
         self.doing = self.title
+        self.hands: Any = None  # 正替她操作的小循环（hands.py）
         self.frame: Optional[Frame] = None
         self.recent: Deque[Frame] = deque(maxlen=round(FRAME_MEMORY_SECONDS) * 30)  # 只有位置和时间，不带图
         self._view_from = 0  # 从第几帧起是现在的画面范围
