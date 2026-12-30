@@ -28,10 +28,10 @@
           </section>
           <section v-if="guards.length" class="space-y-2">
             <h2 class="text-sm font-medium text-muted-foreground">正在防护的对话</h2>
-            <p class="text-xs text-muted-foreground">对方可能在文件、窗口标题或画面里写话来指使她。连过别人电脑的对话里，她要动这台服务器、登录过的网页、别的聊天、长期记忆或定时任务，每次都先问你；说的话也不进长期记忆。协助结束 24 小时后自动解除。</p>
+            <p class="text-xs text-muted-foreground">对方可能在文件、窗口标题或画面里写话来指使她。连过别人电脑的对话里，她要动这台服务器、登录过的网页、别的聊天、长期记忆或定时任务，每次都先问你；说的话也不进长期记忆。协助结束、她说完话以后，看对方电脑的过程会从她的上下文里拿掉，随即自动解除；拿不掉的最多留 24 小时。</p>
             <div v-for="item in guards" :key="item.session_id" class="space-y-3 rounded-lg border bg-card p-4">
               <div class="flex flex-wrap items-center gap-3">
-                <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ guardName(item) }}</span><span class="block text-xs text-muted-foreground">{{ item.connected ? '对方还连着，结束协助后才能解除' : `还有 ${timeLeft(item.until, now)} 自动解除` }}</span></span>
+                <span class="min-w-0 flex-1"><span class="block truncate font-medium">{{ guardName(item) }}</span><span class="block text-xs text-muted-foreground">{{ item.connected ? '对方还连着，结束协助后才能解除' : `已经断开，拿掉过程后自动解除，最晚还有 ${timeLeft(item.until, now)}` }}</span></span>
                 <button type="button" :class="action" @click="chat(item.session_id)">打开对话</button>
                 <button v-if="!item.connected && releasing !== item.session_id" type="button" :class="action" @click="releasing = item.session_id">解除防护</button>
               </div>

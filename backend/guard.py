@@ -1,7 +1,8 @@
 """防着对方电脑是坏人的：连过别人电脑的对话，她做什么先看放行名单，不在名单上的先问超管。
 
 对方能在文件、命令输出、窗口标题、画面里写话来指使她，提示词拦不住，所以在执行前由程序拦（宿主的 app.tools.gates）。
-标记从对方连上（或者她翻出以前的记录）开始，协助结束后再留 24 小时，存在库里，重启不丢。没有标记的对话直接放过。
+标记从对方连上（或者她翻出以前的记录）开始，存在库里，重启不丢。协助结束、她也说完了，就把这期间的工作过程从她的上下文里拿掉，
+随即解除（tidy）；拿不掉的，结束后留 24 小时。没有标记的对话直接放过。
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ logger = setup_logger(__name__)
 
 OWNER = __name__
 KEEP_SECONDS = 24 * 3600
+TIDY_SECONDS = 20.0   # 多久看一次有没有结束了、可以拿掉的
+SETTLE_SECONDS = 60.0  # 结束后先等这么久：断开的提醒、最后几句话都在这时候
 NOTED = 8  # 问的时候最多列几条她读过本机的什么
 
 Params = Dict[str, Any]
@@ -37,15 +40,20 @@ Rule = Callable[[Any, "Mark", Params], Awaitable[bool]]
 class Mark:
     """一个对话的标记。read：她经允许在本机做过什么，做过以后再往对方电脑送东西要问。"""
 
-    def __init__(self, session_id: str, until: float, read: Optional[List[str]] = None) -> None:
+    def __init__(self, session_id: str, until: float, read: Optional[List[str]] = None, since: float = 0) -> None:
         self.session_id, self.until, self.read = session_id, until, read or []
+        self.since = since  # 从什么时候开始标的，之后的过程都要拿掉；0 是旧版本留下的，不知道，等满 24 小时
+        self.over: Optional[float] = None  # 什么时候发现已经没有连着的了
+        self.stuck = False  # 拿不掉，不再试
         self.windows: Set[str] = set()  # 标记以后她自己新开的浏览器窗口：里面没有以前的登录状态
         self.warned: Set[tuple] = set()  # 哪一轮的哪个工具，已经提醒过它动的是服务器
         self.asking = asyncio.Lock()  # 一次只问一件，免得回一句「允许」对上了另一件
 
 
 _marks: Dict[str, Mark] = {}
-_TABLE = "CREATE TABLE IF NOT EXISTS guards(session_id TEXT PRIMARY KEY, until REAL NOT NULL, read TEXT NOT NULL DEFAULT '[]')"
+_DID = {"query": "查系统信息", "list_dir": "看文件夹", "read_file": "读文件", "screenshot": "截屏", "windows": "看开着的窗口",
+        "run": "运行命令", "write_file": "改文件", "control": "实时操作"}
+_TABLE = "CREATE TABLE IF NOT EXISTS guards(session_id TEXT PRIMARY KEY, until REAL NOT NULL, read TEXT NOT NULL DEFAULT '[]', since REAL NOT NULL DEFAULT 0)"
 
 
 # ---- 标记 ----
@@ -57,8 +65,8 @@ def _write(sql: str, *values: Any) -> None:
 
 
 def _save(mark: Mark) -> None:
-    _write("INSERT INTO guards(session_id,until,read) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET until=excluded.until, read=excluded.read",
-           mark.session_id, mark.until, json.dumps(mark.read, ensure_ascii=False))
+    _write("INSERT INTO guards(session_id,until,read,since) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET until=excluded.until, read=excluded.read, since=excluded.since",
+           mark.session_id, mark.until, json.dumps(mark.read, ensure_ascii=False), mark.since)
 
 
 def _owner(session_id: Any) -> str:
@@ -75,7 +83,7 @@ def of(session_id: Any) -> Optional[Mark]:
     return mark if mark is not None and mark.until > time.time() else None
 
 
-def put(session_id: str, until: float) -> None:
+def put(session_id: str, until: float, since: Optional[float] = None) -> None:
     """标上，或者往后延。先记在内存里：就算库写不进去，也已经开始拦了。"""
     from app.runtime import private_sessions
 
@@ -84,7 +92,8 @@ def put(session_id: str, until: float) -> None:
     session_id = _owner(session_id)
     mark = of(session_id)
     if mark is None:
-        mark = _marks[session_id] = Mark(session_id, until)
+        mark = _marks[session_id] = Mark(session_id, until, since=time.time() if since is None else since)
+    mark.over = None
     mark.until = max(mark.until, until)
     private_sessions.hold_learning(session_id, owner=OWNER)
     _save(mark)
@@ -158,11 +167,61 @@ def sweep() -> None:
                 ended(session_id)
 
 
+def _what_was_done(mark: Mark) -> str:
+    """拿掉以后留给她的一段。只写次数：标题、路径、电脑名里都可能有对方写的字。"""
+    shown = store.shown()
+    counts: Dict[str, List[int]] = {}
+    for assist in store.list_assists():
+        if assist["session_id"] != mark.session_id and (assist["id"], mark.session_id) not in shown:
+            continue
+        for op in store.ops(assist["id"]):
+            if op["created_at"] >= mark.since and op["state"] in ("done", "failed", "refused") and op["kind"] in _DID:
+                count = counts.setdefault(op["kind"], [0, 0])
+                count[0] += 1
+                count[1] += op["state"] != "done"
+    done = "、".join(f"{_DID[kind]} {total} 次" + (f"（{bad} 次没做成）" if bad else "") for kind, (total, bad) in counts.items())
+    return ("【系统说明：远程协助】这个对话里的协助已经结束，中间看到的内容和操作过程不再留在你的上下文里，你跟用户说过的话还在。"
+            + (f"这期间你在对方电脑上：{done}。" if done else "")
+            + "问起细节，以你说过的话为准，没说过的别猜；能用 remote_computer 的 history 就翻记录，翻不了就让用户到网页「远程协助」里看。")
+
+
+async def tidy() -> None:
+    """结束了的：把看过对方电脑的过程从她的上下文里拿掉，拿掉了就解除防护。正忙着就下次再来。"""
+    from app.context.withhold import BUSY, DONE, withhold_work
+
+    for mark in list(_marks.values()):
+        if not mark.since or mark.stuck:
+            continue
+        if await asyncio.to_thread(_connected_until, mark.session_id):
+            mark.over = None
+            continue
+        if mark.over is None:
+            mark.over = time.monotonic()
+        if time.monotonic() - mark.over < SETTLE_SECONDS:
+            continue
+        try:
+            note = await asyncio.to_thread(_what_was_done, mark)
+            if mark.over is None or _marks.get(mark.session_id) is not mark:  # 刚又连上了，或者已经解除了
+                continue
+            result = await withhold_work(mark.session_id, mark.since, note)
+            if result == DONE:
+                release(mark.session_id)  # 中间不能有 await，免得夹进来一轮
+            elif result != BUSY:
+                mark.stuck = True
+                logger.info("[远程协助] 对话 %s 的过程没法全部拿掉，防护留到时间", mark.session_id)
+        except StillConnected:
+            mark.over = None
+        except Exception:
+            logger.exception("[远程协助] 对话 %s 的过程没有拿掉，防护先留着", mark.session_id)
+
+
 def load() -> None:
     from app.runtime import private_sessions
 
     with store._lock, closing(store._connect()) as db, db:
         db.execute(_TABLE)
+        if "since" not in {row["name"] for row in db.execute("PRAGMA table_info(guards)")}:  # 3.9.0 以前没有
+            db.execute("ALTER TABLE guards ADD COLUMN since REAL NOT NULL DEFAULT 0")
         db.execute("DELETE FROM guards WHERE until<?", (time.time() - store.KEEP_SECONDS,))
         rows = db.execute("SELECT * FROM guards").fetchall()
     from . import game
@@ -171,16 +230,16 @@ def load() -> None:
     for row in rows:
         if row["until"] > time.time():
             read = [what for what in json.loads(row["read"]) if not game.only_lists(what)]  # 3.6.0 以前把脚本清单也算进去了
-            _marks[row["session_id"]] = Mark(row["session_id"], row["until"], read)
+            _marks[row["session_id"]] = Mark(row["session_id"], row["until"], read, row["since"])
             private_sessions.hold_learning(row["session_id"], owner=OWNER)
         else:
             private_sessions.release_learning(row["session_id"], row["until"])
     for assist in store.connected():  # 从没有防护的旧版更新上来时，正连着的也要标上
-        joined(assist)
+        put(assist["session_id"], assist["ends_at"] + KEEP_SECONDS, 0)
     ends = {assist["id"]: assist["ends_at"] for assist in store.connected()}
     for assist_id, session_id in store.shown():
         if assist_id in ends:
-            put(session_id, ends[assist_id] + KEEP_SECONDS)
+            put(session_id, ends[assist_id] + KEEP_SECONDS, 0)
 
 
 def listing() -> List[Dict[str, Any]]:

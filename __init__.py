@@ -18,6 +18,7 @@ OWNER = __name__
 CLEAN_SECONDS = 600
 register_tool_classes = list(TOOLS)
 _sweeping = None
+_tidying = None
 
 # 实时操控单独放在两个文件里，在就接上
 _HERE = Path(__file__).resolve().parent / "backend"
@@ -56,6 +57,15 @@ async def _sweep() -> None:
         await asyncio.sleep(CLEAN_SECONDS)
 
 
+async def _tidy() -> None:
+    while True:
+        await asyncio.sleep(guard.TIDY_SECONDS)
+        try:
+            await guard.tidy()
+        except Exception:
+            logger.exception("[远程协助] 拿掉看过的过程失败")
+
+
 async def enable() -> None:
     from app.api.debug_tokens import register_debug_route
     from app.api.public_paths import register_public_get_prefix, register_public_webhook
@@ -65,7 +75,7 @@ async def enable() -> None:
     from app.runtime.session_resources import register_release_hook
     from app.tasks.core.live_work import register_live_work
 
-    global _sweeping
+    global _sweeping, _tidying
     guard.start()  # 最先：没拦上就不要启用
     if live is not None:
         broker.live_for, broker.end_live = live.live_for, feed.end_for
@@ -85,6 +95,7 @@ async def enable() -> None:
     register_release_hook(OWNER, _session_released)
     if _sweeping is None:
         _sweeping = asyncio.create_task(_sweep())
+        _tidying = asyncio.create_task(_tidy())
     notify.start()
     logger.info("远程协助插件已启用")
 
@@ -97,13 +108,16 @@ async def disable() -> None:
     from app.runtime.session_resources import unregister_release_hook
     from app.tasks.core.live_work import unregister_live_work
 
-    global _sweeping
+    global _sweeping, _tidying
     for unregister in (public_paths.unregister_owner, environments.unregister_places, unregister_kits, unregister_call_meta, debug_tokens.unregister_debug_routes, unregister_release_hook,
                        unregister_live_work):
         unregister(OWNER)
     if _sweeping is not None:
         _sweeping.cancel()
         _sweeping = None
+    if _tidying is not None:
+        _tidying.cancel()
+        _tidying = None
     notify.stop()
     guard.stop()
     if live is not None:
