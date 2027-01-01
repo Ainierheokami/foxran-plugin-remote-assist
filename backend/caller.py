@@ -36,7 +36,8 @@ def meta(session_ctx: Any, server: str, tool: str) -> Optional[Dict[str, str]]:
     if not remote_only and not config.load_config().feed_enabled:
         return None
     try:
-        return {KEY: issue(replace(rules.turn_of(session_ctx), remote_only=remote_only))}
+        turn = rules.turn_of(session_ctx)
+        return {KEY: issue(replace(turn, remote_only=remote_only or turn.remote_only))}
     except Exception:
         if not remote_only:
             raise

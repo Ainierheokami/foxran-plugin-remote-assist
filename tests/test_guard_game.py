@@ -21,8 +21,8 @@ from app.tools.registry import tool_registry
 from app.tools.tool_manager import ToolManager
 
 load()
-caller, config, game, guard, store = (sys.modules.get(f"{NAME}.backend.{name}") or __import__(f"{NAME}.backend.{name}", fromlist=["x"])
-                                      for name in ("caller", "config", "game", "guard", "store"))
+caller, config, game, guard, rules, store = (sys.modules.get(f"{NAME}.backend.{name}") or __import__(f"{NAME}.backend.{name}", fromlist=["x"])
+                                      for name in ("caller", "config", "game", "guard", "rules", "store"))
 pytestmark = pytest.mark.asyncio
 ON = {"feed_enabled": True, "feed_control": True, "guard_game": True, "guard_game_server": "my-games"}
 
@@ -352,3 +352,26 @@ async def test_scripts_cannot_carry_what_she_read_here(play):
     guard.of(play.session).read = ["看了本机文件"]
     assert not (await play.asks("create_script", game_id="wuwa")).success
     assert (await play.call("capture_crop_asset", game_id="wuwa")).success
+
+
+async def test_a_replay_needs_to_be_named(play, monkeypatch):
+    """重放默认碰不到对方的电脑；点了名的算他本人的，但还是用不了这台服务器。"""
+    from types import SimpleNamespace
+
+    from app.runtime import turn_replay
+
+    play.sight.selected = play.remote
+    ctx = play.ctx()
+    ctx.session_id = f"{play.session}~replay~0123abcd"
+    replay = SimpleNamespace(allow=set())
+    monkeypatch.setitem(turn_replay._replays, "0123abcd", replay)
+    assert rules.turn_of(ctx).replay and not game._devices(rules.turn_of(ctx), True)
+    replay.allow = {"remote_assist"}
+    turn = rules.turn_of(ctx)
+    assert turn.session_id == play.session and game._devices(turn, True) == {play.remote} and not rules.local(turn)
+    ctx.is_subagent = True
+    assert not game._devices(rules.turn_of(ctx), True)
+    ctx.is_subagent = False
+    assert (await play.call("probe_step", on=ctx)).success and play.sight.tickets[-1][2]["local"] is False
+    monkeypatch.delitem(turn_replay._replays, "0123abcd")
+    assert not game._devices(rules.turn_of(ctx), True)

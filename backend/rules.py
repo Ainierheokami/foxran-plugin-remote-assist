@@ -65,9 +65,22 @@ def plain(value: Any, most: int = 80) -> str:
     return " ".join("".join(char if char.isprintable() else " " for char in str(value or "")).split())[:most]
 
 
+REPLAY = "remote_assist"  # 重放时在 allow 里写这个名字，才能用原来那个网页对话连着的电脑
+
+
+def _lent(session_id: str) -> bool:
+    """这次重放是不是点了名，要用那个对话连着的电脑。查不到的不算。"""
+    from app.runtime import turn_replay
+
+    try:
+        return REPLAY in turn_replay.get_replay(session_id.rsplit("~", 1)[-1]).allow
+    except turn_replay.ReplayError:
+        return False
+
+
 def turn_of(session_ctx: Any) -> Turn:
     """和宿主的 access 一样，看这一轮在回应哪几条话，不看最后说话的是谁。"""
-    from app.conversation.replay_id import is_replay_session
+    from app.conversation.replay_id import is_replay_session, real_session_id
     from app.message import is_notice_sender
 
     notes = getattr(session_ctx, "session_notes", None) or {}
@@ -90,9 +103,13 @@ def turn_of(session_ctx: Any) -> Turn:
     whose = list(said.values()) or [(current, False)]
     people = tuple(sorted({who for who, _ in whose if who}))
     platform = str(getattr(session_ctx, "platform", "") or "")
+    replay = is_replay_session(session_id)
+    lent = replay and platform == "webui" and not getattr(session_ctx, "is_subagent", False) and _lent(session_id)
+    if lent:  # 算他本人那个对话的，但始终碰不到这台服务器
+        session_id, replay = real_session_id(session_id), False
     return Turn(session_id, platform, getattr(session_ctx, "conversation", None), getattr(session_ctx, "bot_name", None), people, current,
                 bool(people) and all(real for _, real in whose), "、".join(plain(names.get(who) or who, 30) for who in people[:3]) or ("网页" if platform == "webui" else ""),
-                bool(getattr(session_ctx, "is_subagent", False)), is_replay_session(session_id))
+                bool(getattr(session_ctx, "is_subagent", False)), replay, lent)
 
 
 def not_theirs(assist: Dict[str, Any], turn: Turn) -> str:
