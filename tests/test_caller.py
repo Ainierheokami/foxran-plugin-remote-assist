@@ -70,7 +70,7 @@ async def test_no_ticket_unless_the_door_is_open(web, place):  # noqa: F811
 async def test_what_it_says(play, caplog):
     caplog.set_level(logging.DEBUG)
     kept = ticket(play.eight)
-    assert (await play.local("caller", ticket=kept)).json() == {"name": "人8", "who": ANY, "local": False, "assists": []}
+    assert (await play.local("caller", ticket=kept)).json() == {"name": "人8", "who": ANY, "local": False, "trusted": False, "assists": []}
     assert guard.of(play.eight.session_id) is None
     given = await play.give(level="watch")
     said = (await play.local("caller", ticket=kept)).json()["assists"]  # 同一张票，每次现算
@@ -86,7 +86,7 @@ async def test_what_it_says(play, caplog):
     owner = (await play.ask(play.owner)).json()  # 防护中的对话，没经超管点过的只限远程
     assert owner["local"] is False and [item["id"] for item in owner["assists"]] == [play.id]
     admin = (await play.ask(tell(play.place.group, "42"))).json()
-    assert admin == {"name": "人42", "who": ANY, "local": True, "assists": []}
+    assert admin == {"name": "人42", "who": ANY, "local": True, "trusted": False, "assists": []}
     assert kept not in caplog.text
 
 

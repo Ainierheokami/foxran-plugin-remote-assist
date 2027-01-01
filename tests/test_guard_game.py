@@ -33,6 +33,7 @@ class GameSight:
     def __init__(self):
         self.selected, self.done, self.tickets, self.aware, self.delay = "", [], [], True, 0.0
         self.busy = ""
+        self.games = [{"id": "wuwa", "remote_only": True, "editable": True}, {"id": "rail", "editable": False}]
         self.switch = None  # 核对完以后、真的做之前，有人换了来源
 
     async def call_tool(self, _connection, tool, args, timeout=None, meta=None):
@@ -50,6 +51,8 @@ class GameSight:
         if self.switch is not None:
             self.selected = self.switch
         self.tickets.append((tool, dict(args), who))
+        if tool == "list_runnables":
+            return self.said(games=self.games, scripts=[{"id": "wuwa_daily", "game_id": "wuwa"}, {"id": "rail_daily", "game_id": "rail"}])
         target = args.get("source_id") or self.selected
         if game.TOOLS.get(tool) == game.ANY:
             return self.said()
@@ -239,7 +242,7 @@ async def test_unknown_tools_and_other_servers_are_asked(play):
         assert not (await play.asks(name, server="other", source_id=play.remote)).success
     play.settings(guard_game_server="my")  # 名字只对一半不算
     assert not (await play.asks("capture_snapshot")).success
-    assert play.sight.tickets == []
+    assert {tool for tool, *_ in play.sight.tickets} == {"list_runnables"}  # 只查过 update_script 改的是哪个游戏
 
 
 async def test_a_plain_tool_with_the_same_name_is_asked(play):
@@ -327,3 +330,25 @@ async def test_the_name_may_be_left_out(play):
     assert caller.look_up(caller.meta(play.ctx(), "my-games", "get_run_result")[caller.KEY])["local"] is False  # 没经过关卡的
     play.sight.selected = ""
     assert not (await play.asks("start_run")).success  # 动服务器的照旧问
+
+
+async def test_writing_scripts_for_a_game_on_his_computer(play):
+    """从远程电脑上登记的游戏，写脚本不问；服务器上也有的照旧问。票据始终只限远程。"""
+    play.sight.selected = play.remote
+    assert (await play.call("add_remote_game", window="0xd")).success
+    for name, args in (("create_script", {"game_id": "wuwa"}), ("update_script", {"script_id": "wuwa_daily"}), ("capture_crop_asset", {"game_id": "wuwa"}),
+                       ("update_game_guide", {"game_id": "wuwa"})):
+        assert (await play.call(name, **args)).success, name
+        assert play.sight.tickets[-1][2]["local"] is False and play.sight.tickets[-1][2]["trusted"] is True
+    assert not play.pending()
+    for name, args in (("create_script", {"game_id": "rail"}), ("update_script", {"script_id": "rail_daily"}), ("update_script", {"script_id": "nope"}), ("update_script", {})):
+        assert not (await play.asks(name, **args)).success
+    play.sight.games[0]["editable"] = False  # 别人登记的
+    assert not (await play.asks("create_script", game_id="wuwa")).success
+
+
+async def test_scripts_cannot_carry_what_she_read_here(play):
+    play.sight.selected = play.remote
+    guard.of(play.session).read = ["看了本机文件"]
+    assert not (await play.asks("create_script", game_id="wuwa")).success
+    assert (await play.call("capture_crop_asset", game_id="wuwa")).success

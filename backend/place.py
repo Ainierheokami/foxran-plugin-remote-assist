@@ -55,7 +55,8 @@ def describe(assist: Dict[str, Any], grant: Optional[shares.Grant] = None) -> Li
         facts.append(f"{off}。")
     if online:
         facts.append("他说「我的电脑」「我这台」，指的多半就是它。看它、动它用 remote_computer、remote_control；别的工具默认动的是你所在的服务器，"
-                     "GameSight 也一样，要在它上面跑现成的游戏脚本，先在它上面打开游戏，再用 GameSight 的 request_remote_control 接过去。")
+                     "GameSight 也一样，要在它上面跑现成的游戏脚本，先在它上面打开游戏，再用 GameSight 的 request_remote_control 接过去；"
+                     "GameSight 里还没有这个游戏，就先 list_remote_windows、add_remote_game 登记，再接着写脚本，不用让他去网页上加。")
     elif assist["state"] != "waiting":
         facts.append(unlinked())
     facts.append(WHICH)

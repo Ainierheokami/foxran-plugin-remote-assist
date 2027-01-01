@@ -93,7 +93,9 @@ def look_up(ticket: str) -> Optional[Dict[str, Any]]:
         return None
     # 接下来画面和字会经 MCP 到她那里，先标上防护
     usable = [shares.shown(grant) for grant in shares.grants(turn) if grant.assist["state"] == "connected"]
-    return {"name": turn.name, "who": _who(turn), "local": rules.local(turn), "assists": [
+    return {"name": turn.name, "who": _who(turn), "local": rules.local(turn),
+            # 本来能用这台服务器，只是这一次限在远程：改从远程电脑上登记的游戏时，算他自己的
+            "trusted": turn.remote_only and rules.local(replace(turn, remote_only=False)), "assists": [
         {"id": grant.assist["id"], "name": grant.assist["name"], "watch": not why_not(grant, False), "operate": not why_not(grant, True),
          "why": why_not(grant, False) or why_not(grant, True)} for grant in usable]}
 

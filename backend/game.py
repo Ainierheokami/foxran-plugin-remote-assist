@@ -26,21 +26,24 @@ logger = setup_logger(__name__)
 SOURCES, STATUS = "list_capture_sources", "get_capture_status"
 CHECK_SECONDS = 10.0
 
-ANY, NAMED, THERE = "any", "named", "there"
-# 工具名 -> 什么时候不用问。不在里面的都问：开关游戏、改脚本素材和配置、看日志和以前的运行
+ANY, NAMED, THERE, OURS = "any", "named", "there", "ours"
+# 工具名 -> 什么时候不用问。不在里面的都问：开关游戏、改配置、看日志和以前的运行
 TOOLS: Dict[str, str] = {
     # 选着哪台都行：只是列出有什么；GameSight 本来就给不能用本机的人看
-    **dict.fromkeys(("list_runnables", "step_reference", "get_game_guide", SOURCES, "remote_control_status"), ANY),
+    **dict.fromkeys(("list_runnables", "step_reference", "get_game_guide", SOURCES, "remote_control_status", "inspect_script", "validate_script"), ANY),
     # 参数里写明了是对方哪台电脑
-    **dict.fromkeys(("auto_bind_capture", "list_remote_windows", "request_remote_control"), NAMED),
+    **dict.fromkeys(("auto_bind_capture", "list_remote_windows", "request_remote_control", "add_remote_game"), NAMED),
     # GameSight 正选着对方的电脑
     **dict.fromkeys((STATUS, "capture_snapshot", "read_screen_text", "detect_ui_objects", "probe_step",
-                     "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish"), THERE),
+                     "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish", "test_template"), THERE),
+    # 改的是从远程电脑上登记的游戏：这些脚本只能在远程跑，到不了这台服务器。服务器上也有的游戏，改脚本照旧问
+    **dict.fromkeys(("create_script", "update_script", "rollback_script", "create_task", "update_task", "update_game_guide",
+                     "capture_crop_asset", "list_assets", "get_asset_image"), OURS),
 }
 # 只说有哪些脚本、怎么写、游戏里按什么键，没有这台服务器上的私人内容。窗口标题会带出网页名，所以列来源、看状态的不算
 _LISTS = ("list_runnables", "step_reference", "get_game_guide", "remote_control_status")
-FINDS = {"list_remote_windows", "request_remote_control"}  # 不写 source_id 就是他能用的那一台远程电脑
-OPERATE = {"request_remote_control", "probe_step", "start_run", "stop_run", "assist_act", "assist_finish"}
+FINDS = {"list_remote_windows", "request_remote_control", "add_remote_game"}  # 不写 source_id 就是他能用的那一台远程电脑
+OPERATE = {"request_remote_control", "add_remote_game", *(tool for tool, when in TOOLS.items() if when == OURS), "probe_step", "start_run", "stop_run", "assist_act", "assist_finish"}
 
 
 def only_lists(name: str) -> bool:
@@ -50,7 +53,7 @@ def only_lists(name: str) -> bool:
 
 def _sends(tool: str, args: Dict[str, Any]) -> bool:
     """参数里能不能夹带内容到对方电脑上，比如一个键一个键地按出来。"""
-    return tool == "probe_step" or bool(tool == "start_run" and args.get("params") or tool == "assist_act" and (args.get("key") or args.get("text")))
+    return tool in ("probe_step", "create_script", "update_script") or bool(tool == "start_run" and args.get("params") or tool == "assist_act" and (args.get("key") or args.get("text")))
 
 
 def _devices(turn: Turn, operate: bool) -> Set[str]:
@@ -80,6 +83,19 @@ async def _state(tool: Any, turn: Turn) -> Optional[Dict[str, Any]]:
     except Exception as exc:
         logger.warning("[远程协助] 问不到 GameSight 的状态，这一步照旧问超管：%s", exc)
         return None
+
+
+async def _ours(tool: Any, turn: Turn, args: Dict[str, Any]) -> bool:
+    """要改的游戏是不是从远程电脑上登记的、这个人能改。问不出来的算不是，照旧问超管。"""
+    try:
+        listed = await _ask(tool, "list_runnables", caller.issue(replace(turn, remote_only=True)))
+        target = args.get("script_id") or args.get("task_id")
+        found = next((item.get("game_id") for kind in ("scripts", "tasks") for item in listed.get(kind) or [] if target and item.get("id") == target), None)
+        game = args.get("game_id") or found
+        return any(item.get("id") == game and item.get("remote_only") is True and item.get("editable") is True for item in listed.get("games") or [])
+    except Exception as exc:
+        logger.warning("[远程协助] 问不到 GameSight 里这个游戏能不能改，这一步照旧问超管：%s", exc)
+        return False
 
 
 HERE = "这台服务器，不是对方的电脑"
@@ -130,7 +146,7 @@ async def wrong_computer(turn: Turn, where: str) -> str:
     if not names:
         return ""
     return (f"没有执行，也还没去问超管：这一步动的是你所在的服务器，而这个对话正连着「{'」「'.join(names)}」。他要的多半是在那台上做："
-            "游戏没开就用 remote_control 或 remote_computer 在那台上打开，再用 GameSight 的 request_remote_control（只写 game_id 就行）申请操作，对方同意后 start_run。"
+            "游戏没开就用 remote_control 或 remote_computer 在那台上打开，再用 GameSight 的 request_remote_control（只写 game_id 就行）申请操作，对方同意后 start_run；GameSight 里还没有这个游戏，就用 list_remote_windows 找到窗口、add_remote_game 登记。"
             "从对话里分不清他说的是哪台，就先问他一句；他说清了就是要动服务器上的，再原样调用一次，会去问超管。")
 
 
@@ -159,5 +175,7 @@ async def passes(turn: Turn, read_host: bool, name: str, args: Dict[str, Any]) -
         return False
     if when == THERE:
         return state["selected"] in devices
+    if when == OURS:
+        return await _ours(tool, turn, args)
     # 他刚经超管允许用过这台服务器上的游戏，GameSight 还替他占着；只限远程的票据换不走，要再点一次
     return when == ANY or bool(state["selected"]) or not turn.name or state["in_use_by"] != turn.name[:40]
