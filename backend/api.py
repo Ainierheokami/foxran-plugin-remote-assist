@@ -476,6 +476,11 @@ class Joining(BaseModel):
     allow: Dict[str, str] = Field(default_factory=dict, max_length=12)
 
 
+class Back(BaseModel):
+    info: Dict[str, str] = Field(default_factory=dict, max_length=12)
+    allow: Dict[str, str] = Field(default_factory=dict, max_length=12)
+
+
 class Poll(BaseModel):
     have: List[str] = Field(default_factory=list, max_length=20)
     allow: Dict[str, str] = Field(default_factory=dict, max_length=12, description="对方现在给的权限，见 broker.ALLOW")
@@ -590,6 +595,11 @@ def _over(assist: Optional[Dict[str, Any]]) -> Dict[str, str]:
     return {"over": (assist or {}).get("end_reason") or "协助已经结束"}
 
 
+def _told_info(said: Dict[str, str]) -> Dict[str, str]:
+    """对方报来的电脑信息。notice 是服务器自己写的提醒，不收。"""
+    return {key[:30]: value[:200] for key, value in said.items() if key != "notice"}
+
+
 @client.post(f"{CLIENT}/look")
 async def client_look(request: Request):
     """同意之前先给对方看：谁要连、多久。能做什么由对方自己选。"""
@@ -614,8 +624,7 @@ async def client_join(request: Request):
             return None
         said = Joining.model_validate(seal.Box(seal.sub(found[1], "join")).open_json(f"join|{body.pub}", body.box))
         ours, link = seal.agree(found[1], body.pub)
-        # notice 是服务器自己写的提醒，不收对方报来的
-        info = {key[:30]: value[:200] for key, value in said.info.items() if key != "notice"}
+        info = _told_info(said.info)
         joined = store.join(body.tag, link, info, said.device, most=config.load_config().max_connected)
         return joined and (*joined, said, ours, link)
 
@@ -670,9 +679,33 @@ async def client_result(request: Request):
 async def client_leave(request: Request):
     call = await _call("leave", request)
     if call.assist["state"] == "connected":
-        await broker.end(call.assist["id"], "对方断开了")
+        await broker.end(call.assist["id"], store.LEFT)
         notify.left(call.assist["id"])
     return call.answer(ok=True)
+
+
+@client.post(f"{CLIENT}/back")
+async def client_back(request: Request):
+    """对方自己断开以后点了「重新连接」，或者换成管理员身份重新打开后接着连。用的还是原来那把钥匙。"""
+    call = await _call("back", request)
+    body = call.read(Back)
+    if not call.newest:
+        return call.answer(**_over(call.assist))
+    was = call.assist["state"]
+    try:
+        assist = await asyncio.to_thread(store.back, call.assist["id"], _told_info(body.info), most=config.load_config().max_connected)
+    except store.Full as exc:
+        raise HTTPException(status_code=503, detail="现在连着的电脑已经到上限，过一会儿再试") from exc
+    if assist is None:
+        return call.answer(**_over(call.assist))
+    if was == "connected":
+        broker.end_live(assist["id"], "对方的程序重新打开了")  # 旧的那个还挂着的画面不算数
+    await asyncio.to_thread(guard.joined, assist)
+    broker.set_allow(assist["id"], body.allow)
+    broker.touch(assist["id"])
+    logger.info("[远程协助] %s 又连回来了", assist["id"])
+    notify.back(assist["id"])
+    return call.answer(seconds_left=max(0, int(assist["ends_at"] - time.time())))
 
 
 # ---- 本机接口：给同一台机器上的程序看画面、操作一个窗口 ----

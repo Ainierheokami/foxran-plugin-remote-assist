@@ -62,7 +62,7 @@ def describe(assist: Dict[str, Any], grant: Optional[shares.Grant] = None) -> Li
     facts.append(WHICH)
     facts.append("它读不到宿主机和沙盒的文件，反过来也一样。")
     if assist["info"].get("admin") == "否":
-        facts.append("对方的程序没有管理员权限，重启服务、改系统设置会失败。真需要时重新发起一次协助，让对方在同意页点「用管理员身份重新打开」。")
+        facts.append("对方的程序没有管理员权限，重启服务、改系统设置会失败。真需要时让对方点「更改权限」里的「用管理员身份重新打开」，打开后点「接着连接」，不用重新配对；程序是 3.4 以前的没有这一项，要重新发起一次。")
     if guard.of(here) is not None:
         facts.append("这个对话连过别人的电脑，正在防护：协助自己的工具、沙盒、看图、搜索、用没用过的 session_id 开浏览器看公开网页，都直接能用；别的工具你照常直接调用，程序会当场弹出来等超管点，不用你先在聊天里要许可，也别因为“还没授权”停下来等；点一次只管那一次。被拒绝了看理由：说你弄错了地方就改过来接着做，别的就停下来说明，别换法子。")
     if grant is None and (known := broker.known_before(assist)):

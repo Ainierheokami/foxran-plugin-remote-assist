@@ -325,7 +325,7 @@ async def test_turning_it_off_sends_the_waiting_ones_away(served):
 
 # ---- 哪些不用登录、停用后还剩什么 ----
 
-OPEN = {f"{C}/look", f"{C}/join", f"{C}/poll", f"{C}/result", f"{C}/leave", f"{api.DOWNLOAD}/windows", f"{api.DOWNLOAD}/start", live.PATH,
+OPEN = {f"{C}/look", f"{C}/join", f"{C}/poll", f"{C}/result", f"{C}/leave", f"{C}/back", f"{api.DOWNLOAD}/windows", f"{api.DOWNLOAD}/start", live.PATH,
         *(f"{api.FEED}/{name}" for name in ("list", "start", "windows", "frame", "stop", "control", "act", "hold", "caller"))}  # feed 自己验令牌，见 test_feed.py
 
 

@@ -21,6 +21,7 @@ from . import seal
 CODE_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 0 O 1 I L
 CODE_LENGTH = 12
 CODE_SECONDS = 10 * 60
+LEFT = "对方断开了"  # 这样结束的，对方到时间之前能自己连回来
 ENDED_SECONDS = 10 * 60  # 结束后钥匙再留一会儿，好让对方收到加密的“已经结束”
 KEEP_SECONDS = 30 * 86400
 OPEN = ("queued", "sent")
@@ -145,7 +146,8 @@ def _expire(db: sqlite3.Connection) -> None:
         _end(db, assist_id, reason)
 
 
-    db.execute("UPDATE assists SET token_hash=NULL, link='' WHERE token_hash IS NOT NULL AND state='ended' AND ended_at<=?", (now - ENDED_SECONDS,))
+    db.execute("UPDATE assists SET token_hash=NULL, link='' WHERE token_hash IS NOT NULL AND state='ended' AND ended_at<=? "
+               "AND (end_reason!=? OR ends_at<=?)", (now - ENDED_SECONDS, LEFT, now))
 
 
 def _end(db: sqlite3.Connection, assist_id: str, reason: str) -> None:
@@ -306,6 +308,22 @@ def join(tag: str, link: bytes, info: Dict[str, Any], device_key: str = "", *, m
             _remember(db, _hash(token))
     found = _assist(row)
     return (found, token) if found else None
+
+
+def back(assist_id: str, info: Dict[str, Any], *, most: int) -> Optional[Dict[str, Any]]:
+    """对方自己断开以后又连回来，或者换了管理员身份重新打开：还是原来那次，到原来说好的时间为止。协助人结束的、到时间的返回 None。"""
+    with _lock, closing(_connect()) as db, db:
+        _expire(db)
+        row = db.execute("SELECT * FROM assists WHERE id=? AND link!='' AND (state='connected' OR (state='ended' AND end_reason=? AND ends_at>?))",
+                         (assist_id, LEFT, time.time())).fetchone()
+        if row is None:
+            return None
+        if row["state"] != "connected" and db.execute("SELECT COUNT(*) FROM assists WHERE state='connected'").fetchone()[0] >= most:
+            raise Full
+        info = {**info, **{key: value for key, value in json.loads(row["info"]).items() if key == "notice"}}
+        row = db.execute("UPDATE assists SET state='connected', ended_at=NULL, end_reason='', info=? WHERE id=? RETURNING *",
+                         (json.dumps(info, ensure_ascii=False), assist_id)).fetchone()
+    return _assist(row)
 
 
 def _named(info: Dict[str, Any], known: Optional[sqlite3.Row]) -> str:
