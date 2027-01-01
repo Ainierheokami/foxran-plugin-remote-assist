@@ -38,7 +38,7 @@ TOOLS: Dict[str, str] = {
                      "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish", "test_template"), THERE),
     # 改的是从远程电脑上登记的游戏：这些脚本只能在远程跑，到不了这台服务器。服务器上也有的游戏，改脚本照旧问
     **dict.fromkeys(("create_script", "update_script", "rollback_script", "create_task", "update_task", "update_game_guide",
-                     "capture_crop_asset", "list_assets", "get_asset_image"), OURS),
+                     "capture_crop_asset", "list_assets", "get_asset_image", "get_stamina_status"), OURS),
 }
 # 只说有哪些脚本、怎么写、游戏里按什么键，没有这台服务器上的私人内容。窗口标题会带出网页名，所以列来源、看状态的不算
 _LISTS = ("list_runnables", "step_reference", "get_game_guide", "remote_control_status")
