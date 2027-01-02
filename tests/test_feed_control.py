@@ -447,7 +447,8 @@ async def test_reconnecting_keeps_the_window(game):
     before = await game.number()
     game.client.ws.transport.abort()
     await until(lambda: now.state == "lost")
-    assert "断线" in (await game.act(press())).json()["detail"]
+    refused = (await game.act(press())).json()
+    assert "断线" in refused["detail"] and refused["state"] == "lost" and refused["sent"] is False
     await until(lambda: len(game.asked()) == 2 and game.ready())
     assert game.now() is now and game.asked()[1]["only"] == WINDOW["id"]
     assert (await game.act({"do": "click", "x": 1, "y": 1}, on=before)).status_code in (200, 409)

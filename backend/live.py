@@ -286,9 +286,12 @@ class _Link:
         self.channel = channel
         self.out: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
         self.stuck = asyncio.Event()
+        self.why = ""  # 为什么断的，只进日志
+        self.since = time.monotonic()
 
     def send(self, **message: Any) -> None:
         if self.out.qsize() >= MAX_OUT:
+            self.why = self.why or "发给对方的积压太多"
             self.stuck.set()
             return
         self.out.put_nowait(seal.even(message))
@@ -667,7 +670,7 @@ class Live:
         self._drop_acts("对方的电脑断线了，不知道做到哪了，等它连回来先看看画面")
         self._drop_replies("对方的电脑断线了")
         self._ring()
-        logger.info("[远程协助] %s 实时操控断线，等它连回来", self.assist_id)
+        logger.info("[远程协助] %s 实时操控断线，等它连回来：连了 %.0f 秒，%s", self.assist_id, time.monotonic() - link.since, link.why or "发不出去")
 
     def _on_frame(self, link: _Link, data: bytes) -> None:
         head, jpeg = _split(data)
@@ -702,6 +705,8 @@ class Live:
                 elif not self.control:
                     self._declined()
                     self._end("只让看，没让动键盘鼠标", refused=True)
+        elif kind == "here" and (why := _words(message)):  # 3.5 起，重连回来会说上次是怎么断的
+            logger.info("[远程协助] %s 连回来了，那边说上次断开是：%s", self.assist_id, why)
         elif kind == "refused":
             if message.get("by") != "program":  # 窗口关了、权限没开这些不是主人不愿意
                 self._declined()
@@ -983,8 +988,10 @@ async def _read(ws: WebSocket, live: Live, link: _Link) -> None:
         try:
             message = await asyncio.wait_for(ws.receive(), QUIET_SECONDS if live.state == "ready" else ASK_SECONDS)
         except asyncio.TimeoutError:
+            link.why = f"{QUIET_SECONDS:.0f} 秒没有动静"
             return
         if message["type"] == "websocket.disconnect" or live._link is not link:
+            link.why = link.why or f"连接关了（{message.get('code', '没说')}）"
             return
         now = time.monotonic()
         if now - since >= 2:

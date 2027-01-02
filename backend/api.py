@@ -869,9 +869,10 @@ ACT_BODY = (64_000, 5.0)
 _arriving = asyncio.Lock()  # 先来的先读完、先发出去。读内容要等，不排队的话后来的可能抢到前面
 
 
-def _act_failed(exc: live.LiveError) -> JSONResponse:
+def _act_failed(exc: live.LiveError, lost: bool = False) -> JSONResponse:
+    """lost：现在断着线，正等对方连回来。"""
     more = {"step": exc.step, "paused": exc.paused, "sent": exc.sent} if isinstance(exc, feed.ActFailed) else {"step": None, "paused": "", "sent": False}
-    return JSONResponse({"detail": str(exc), **more}, status_code=409)
+    return JSONResponse({"detail": str(exc), **more, **({"state": "lost"} if lost else {})}, status_code=409)
 
 
 @client.post(f"{FEED}/act")
@@ -879,6 +880,7 @@ async def feed_act(request: Request):
     """验令牌不进线程，不然同时来的两个会乱了先后。"""
     if refused := feed.closed(request, control=True):
         raise HTTPException(status_code=refused[0], detail=refused[1])
+    body = None
     try:
         async with _arriving:
             body = await _body(request, FeedAct, ACT_BODY)
@@ -888,7 +890,8 @@ async def feed_act(request: Request):
             if not done.ok:
                 raise feed.failed(body.id, done)
     except live.LiveError as exc:
-        return _act_failed(exc)
+        now = live.current(body.id) if body is not None else None
+        return _act_failed(exc, now is not None and now.state == "lost")
     return {"ok": True}
 
 
