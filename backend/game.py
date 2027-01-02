@@ -61,8 +61,8 @@ def _devices(turn: Turn, operate: bool) -> Set[str]:
     return {f"remote:{grant.assist['id']}" for grant in shares.grants(turn) if grant.assist["state"] == "connected" and not caller.why_not(grant, operate)}
 
 
-async def _ask(tool: Any, name: str, ticket: str) -> Dict[str, Any]:
-    answer = await tool.mcp_client.call_tool(tool.connection_id, name, {}, timeout=CHECK_SECONDS, meta={caller.KEY: ticket})
+async def _ask(tool: Any, name: str, ticket: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    answer = await tool.mcp_client.call_tool(tool.connection_id, name, args or {}, timeout=CHECK_SECONDS, meta={caller.KEY: ticket})
     said = json.loads(answer.content[0]["text"])
     if answer.isError or not isinstance(said, dict):
         raise ValueError("答的看不懂")
@@ -95,6 +95,18 @@ async def _ours(tool: Any, turn: Turn, args: Dict[str, Any]) -> bool:
         return any(item.get("id") == game and item.get("remote_only") is True and item.get("editable") is True for item in listed.get("games") or [])
     except Exception as exc:
         logger.warning("[远程协助] 问不到 GameSight 里这个游戏能不能改，这一步照旧问超管：%s", exc)
+        return False
+
+
+async def _ran_there(tool: Any, turn: Turn, args: Dict[str, Any]) -> bool:
+    """跑完后 GameSight 会放开对方的画面，这时查结果不算动服务器。给只限远程的票据它都肯答，就是对方那台上跑的。"""
+    run_id = str(args.get("run_id") or "").strip()
+    if not run_id:
+        return False
+    try:
+        await _ask(tool, "get_run_result", caller.issue(replace(turn, remote_only=True)), {"run_id": run_id})
+        return True
+    except Exception:
         return False
 
 
@@ -174,7 +186,7 @@ async def passes(turn: Turn, read_host: bool, name: str, args: Dict[str, Any]) -
     if state is None:
         return False
     if when == THERE:
-        return state["selected"] in devices
+        return state["selected"] in devices or what == "get_run_result" and await _ran_there(tool, turn, args)
     if when == OURS:
         return await _ours(tool, turn, args)
     # 他刚经超管允许用过这台服务器上的游戏，GameSight 还替他占着；只限远程的票据换不走，要再点一次

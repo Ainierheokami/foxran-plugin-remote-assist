@@ -32,7 +32,7 @@ class GameSight:
 
     def __init__(self):
         self.selected, self.done, self.tickets, self.aware, self.delay = "", [], [], True, 0.0
-        self.busy = ""
+        self.busy, self.runs = "", {}  # 哪次运行是对着哪台跑的
         self.games = [{"id": "wuwa", "remote_only": True, "editable": True}, {"id": "rail", "editable": False}]
         self.switch = None  # 核对完以后、真的做之前，有人换了来源
 
@@ -53,7 +53,7 @@ class GameSight:
         self.tickets.append((tool, dict(args), who))
         if tool == "list_runnables":
             return self.said(games=self.games, scripts=[{"id": "wuwa_daily", "game_id": "wuwa"}, {"id": "rail_daily", "game_id": "rail"}])
-        target = args.get("source_id") or self.selected
+        target = self.runs.get(args.get("run_id"), args.get("source_id") or self.selected)
         if game.TOOLS.get(tool) == game.ANY:
             return self.said()
         if target not in devices if target else not local:
@@ -127,6 +127,15 @@ async def test_turned_off_everything_is_asked(play):
     assert play.sight.tickets == [] and play.sight.done == []
     assert (await play.asks("probe_step", "allow_once", step="click(x=1,y=1)")).success
     assert play.sight.tickets[-1][2]["local"] is True  # 票据也和以前一样
+
+
+async def test_result_of_a_remote_run_after_the_picture_is_let_go(play):
+    """跑完 GameSight 就放开对方的画面：查那次的结果不问，也不说成动服务器；服务器上的运行照旧问。"""
+    play.sight.runs = {"there": play.remote, "here": ""}
+    assert (await play.call("get_run_result", run_id="there", wait_seconds=40)).success and not play.pending()
+    assert not (await play.asks("get_run_result", run_id="here")).success
+    assert not (await play.asks("get_run_result")).success
+    assert not (await play.asks("start_run", run_id="there")).success
 
 
 async def test_the_question_says_which_computer(play):
