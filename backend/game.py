@@ -35,10 +35,12 @@ TOOLS: Dict[str, str] = {
     **dict.fromkeys(("auto_bind_capture", "list_remote_windows", "request_remote_control", "add_remote_game"), NAMED),
     # GameSight 正选着对方的电脑
     **dict.fromkeys((STATUS, "capture_snapshot", "read_screen_text", "detect_ui_objects", "probe_step",
-                     "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish", "test_template"), THERE),
+                     "start_run", "stop_run", "get_run_result", "assist_act", "assist_finish", "test_template",
+                     "inspect_combat_perception"), THERE),
     # 改的是从远程电脑上登记的游戏：这些脚本只能在远程跑，到不了这台服务器。服务器上也有的游戏，改脚本照旧问
     **dict.fromkeys(("create_script", "update_script", "rollback_script", "create_task", "update_task", "update_game_guide",
-                     "capture_crop_asset", "list_assets", "get_asset_image", "get_stamina_status"), OURS),
+                     "capture_crop_asset", "list_assets", "get_asset_image", "get_stamina_status",
+                     "list_combat_profiles", "save_combat_profile"), OURS),
 }
 # 只说有哪些脚本、怎么写、游戏里按什么键，没有这台服务器上的私人内容。窗口标题会带出网页名，所以列来源、看状态的不算
 _LISTS = ("list_runnables", "step_reference", "get_game_guide", "remote_control_status")
@@ -53,7 +55,7 @@ def only_lists(name: str) -> bool:
 
 def _sends(tool: str, args: Dict[str, Any]) -> bool:
     """参数里能不能夹带内容到对方电脑上，比如一个键一个键地按出来。"""
-    return tool in ("probe_step", "create_script", "update_script") or bool(tool == "start_run" and args.get("params") or tool == "assist_act" and (args.get("key") or args.get("text")))
+    return tool in ("probe_step", "create_script", "update_script", "save_combat_profile") or bool(tool == "start_run" and args.get("params") or tool == "assist_act" and (args.get("key") or args.get("text")))
 
 
 def _devices(turn: Turn, operate: bool) -> Set[str]:
